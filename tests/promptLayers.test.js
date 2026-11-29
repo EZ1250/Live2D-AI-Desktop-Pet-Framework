@@ -86,6 +86,21 @@ test('行为准则对齐：权限模式 / 先诊断再重试 / 忠实汇报 / �
   assert.ok(act.includes('验证产物'), '行动阶段缺少"工具返回后先验证产物"');
 });
 
+test('目标驱动：内置工具优先、computer_* 兜底、可串行/并行、不把步骤抛回用户', () => {
+  const read = (name) => fs.readFileSync(path.join(SRC_DIR, name), 'utf8');
+  const tools = read('layer2-tools.md');
+  const act = read('layer4-phase-act.md');
+  const reflect = read('layer4-phase-reflect.md');
+  for (const kw of ['先判断目的', '内置工具', 'computer_', '串行', '并行', '抛回给用户']) {
+    assert.ok(tools.includes(kw), `第 2 层缺少目标驱动策略：${kw}`);
+  }
+  // 行动阶段允许并行只读、但有副作用的动作一次一个
+  assert.ok(act.includes('并行') && act.includes('一次一个'), '行动阶段缺少"只读可并行 / 副作用一次一个"');
+  assert.ok(act.includes('继续'), '行动阶段缺少"目标没达成继续执行"');
+  // 反思阶段要能继续推进，不能提前把任务还给用户
+  assert.ok(reflect.includes('继续'), '反思阶段缺少"还差步骤就继续"');
+});
+
 test('隐私：自带提示词库不含密钥样式/本机用户路径/邮箱', () => {
   const files = fs.readdirSync(SRC_DIR).filter((f) => f.endsWith('.md'));
   assert.ok(files.length >= 5, '提示词库文件数量不足');

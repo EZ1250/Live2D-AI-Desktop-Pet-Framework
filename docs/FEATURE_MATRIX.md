@@ -13,7 +13,7 @@
 | 手机连接 | MCP/WS、投屏、头像流、手机确认 | Android `AppState`/`CastStreamClient`/`Transport` | `onStop` 后台停 stream；`onCleared`/disconnect 清理 jobs |
 | 系统设置 | 点击穿透/托盘/快捷键/窗口 | `mainImpl` | `shutdown` 清 timer/tray/shortcuts |
 
-结论：功能基本都有明确效果域；本轮把 `computer_*` 独立成电脑控制类，`screen_capture`/`active_window_get`/`open_path` 仍属于更基础的媒体/系统类，避免重复。DSH 桥接与原生工具执行是两条明确分开的通道。
+结论：功能基本都有明确效果域；本轮把 `computer_*` 独立成电脑控制类，`screen_capture`/`active_window_get`/`open_path` 仍属于更基础的媒体/系统类，避免重复；**启动程序也走 `computer_*`**（`win` → 输入程序名 → `enter`，或找图标点击），不新增启动类工具、也不走 shell 提权。DSH 桥接与原生工具执行是两条明确分开的通道。
 
 ## 2. 生命周期规则
 

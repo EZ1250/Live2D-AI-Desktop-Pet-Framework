@@ -19,10 +19,26 @@ let thinkUserClosed = false; // 本轮被用户 × 关闭：不再自动弹出�
 let chatSessionOpen = false; // 对话窗是否打开（浮窗仅在对话打开时显示）
 let thinkRoundActive = false; // 是否有一轮思考正在进行（决定"等待确认"结束后标题回到什么）
 let thinkWaiting = false; // 正在等用户确认（弹窗期间"暂停"）
+/**
+ * 思考窗是**当轮才创建/加载**的，主进程在窗口还没订阅时会丢掉第一批事件（通常正好是 `start`），
+ * 所以不能依赖 `start` 来分轮/判断"推理流是否连续"。用下面两个自愈状态：
+ * - thinkRoundClosed：上一轮已结束（收到 done/error）。再来事件时按"新一轮"先清空旧内容；
+ * - thinkStreamOpen：当前最后一行是未结束的推理段，后续 reasoning 增量可以往里追加。
+ */
+let thinkRoundClosed = true;
+let thinkStreamOpen = false;
+
+/** 清掉"自动折叠成胶囊"的定时器：新事件/弹提问/展开面板时都要取消，避免把用户正在看的浮窗收掉 */
+function clearThinkCollapseTimer(): void {
+  if (!thinkHideTimer) return;
+  window.clearTimeout(thinkHideTimer);
+  thinkHideTimer = 0;
+}
 
 /** 弹确认框期间把浮窗切成"暂停等待"态；用户作答后恢复 */
 function setThinkWaiting(on: boolean): void {
   thinkWaiting = on;
+  if (on) clearThinkCollapseTimer(); // 等用户确认期间别自动折叠
   const panel = elementById<HTMLElement>('think-panel');
   const title = elementById<HTMLElement>('think-title');
   panel?.classList.toggle('is-waiting', on);
@@ -110,6 +126,7 @@ function collapseThinkPanel(): void {
  */
 function scheduleThinkCollapse(ms: number): void {
   if (THINK_PANEL_MODE) return;
+  clearThinkCollapseTimer(); // 先清旧 handle：否则旧定时器仍会触发，把浮窗收掉
   thinkHideTimer = window.setTimeout(collapseThinkPanel, ms);
 }
 
@@ -167,6 +184,26 @@ function clearPlan(): void {
   planEl.hidden = true;
 }
 
+/** 流式推理一行最多铺多少字（超出只保留开头，"共 N 字"提示 + title 里有全文） */
+const THINK_STREAM_BODY_MAX = 4000;
+/** 一条流式推理行最多累积多少字（超过另起一行，避免单个 div / title 无限长） */
+const THINK_STREAM_LINE_MAX = 20000;
+
+/**
+ * 把（可能是流式累积的）完整推理文本写进行元素。
+ * 正文只显示前 THINK_STREAM_BODY_MAX 字，完整内容挂在 title 上——思考链可能上万字，
+ * 全塞进 DOM 会让浮窗渲染变慢；悬浮可看全文。
+ */
+function applyThinkLineText(line: HTMLElement, full: string): void {
+  if (full.length > THINK_STREAM_BODY_MAX) {
+    line.textContent = `${full.slice(0, THINK_STREAM_BODY_MAX)}…（共 ${full.length} 字）`;
+    line.title = full;
+  } else {
+    line.textContent = full;
+    line.title = '';
+  }
+}
+
 function pushThinkLine(evt: ThinkEvent): void {
   // 对话窗已关闭 / 本轮被 × 关闭 → 不弹浮窗（其他功能不受影响）
   if (!chatSessionOpen) return;
@@ -179,25 +216,66 @@ function pushThinkLine(evt: ThinkEvent): void {
     window.clearTimeout(thinkHideTimer);
     thinkHideTimer = 0;
   }
-  if (evt.kind === 'start') {
+  const raw = evt.text ?? '';
+  // 分轮：start 正常到达时用它；思考窗是**当轮才创建/加载**的，主进程可能把 start 丢掉，
+  // 这时用"上一轮已结束（thinkRoundClosed）"兜底判定新一轮——否则新内容会接在上一轮后面，
+  // 标题也会一直停在"思考完成"。
+  if (evt.kind === 'start' || (thinkRoundClosed && evt.kind !== 'done')) {
     list.replaceChildren(); // 新一轮：清空旧内容并自动展开
     clearPlan(); // 新一轮的任务清单也清空（AI 会重新 plan_update）
     thinkRoundActive = true;
     thinkWaiting = false;
+    thinkRoundClosed = false;
+    thinkStreamOpen = false;
     panel.classList.remove('is-waiting');
     if (title) title.textContent = '思考中…';
     thinkUserClosed = false;
     expandThinkPanel();
   }
+  // 完成行的正文和标题重复（标题已经写"思考完成"）：不再往正文补一行，只收尾
+  if (evt.kind === 'done' && raw === '思考完成') {
+    thinkRoundActive = false;
+    thinkRoundClosed = true;
+    thinkStreamOpen = false;
+    if (title && !thinkWaiting) title.textContent = '思考完成';
+    scheduleThinkCollapse(8000);
+    return;
+  }
+  // 推理内容是**逐 token 流式**推来的（DSH 每个 reasoning-delta 一条事件）。每来一条就新建一行
+  // 会让浮窗变成"一个词一行"；这里追加到最后一条**未结束**的推理段里，保持成段可读。
+  // 不依赖 start（它可能被丢）：靠 thinkStreamOpen 记录"上一行是否还是未结束的推理段"，
+  // tool/result/done/error 都会把它置 false，让后续推理另起一段。
+  if (evt.kind === 'reasoning' && raw && thinkStreamOpen) {
+    const last = list.lastElementChild as HTMLElement | null;
+    const prev = last && last.classList.contains('is-reasoning') ? last.dataset.fullText ?? '' : null;
+    if (last && prev !== null && prev.length + raw.length <= THINK_STREAM_LINE_MAX) {
+      const full = prev + raw;
+      last.dataset.fullText = full;
+      applyThinkLineText(last, full);
+      list.scrollTop = list.scrollHeight;
+      if (!thinkCollapsed) {
+        panel.hidden = false;
+        panel.setAttribute('aria-hidden', 'false');
+      }
+      return;
+    }
+  }
   const line = document.createElement('div');
   line.className = `think-line is-${evt.kind}`;
-  // 单条过长（思考链/工具结果可能是整段文件）只显示前 600 字，完整内容挂在 title 上，避免浮窗被撑爆
-  const raw = evt.text ?? '';
-  if (raw.length > 600) {
-    line.textContent = `${raw.slice(0, 600)}…（共 ${raw.length} 字）`;
-    line.title = raw;
+  if (evt.kind === 'reasoning') {
+    // 流式推理行的完整文本存在 dataset 里，后续 token 继续往这里追加
+    line.dataset.fullText = raw;
+    applyThinkLineText(line, raw);
+    thinkStreamOpen = true;
   } else {
-    line.textContent = raw;
+    thinkStreamOpen = false; // 工具/结果等事件是段落边界：后续推理另起一段
+    if (raw.length > 600) {
+      // 单条过长（工具结果可能是整段文件）只显示前 600 字，完整内容挂在 title 上，避免浮窗被撑爆
+      line.textContent = `${raw.slice(0, 600)}…（共 ${raw.length} 字）`;
+      line.title = raw;
+    } else {
+      line.textContent = raw;
+    }
   }
   list.appendChild(line);
   while (list.childElementCount > 30) list.removeChild(list.firstElementChild as Element);
@@ -210,10 +288,12 @@ function pushThinkLine(evt: ThinkEvent): void {
   }
   if (evt.kind === 'done') {
     thinkRoundActive = false;
+    thinkRoundClosed = true;
     if (title && !thinkWaiting) title.textContent = '思考完成';
     scheduleThinkCollapse(8000); // 8s 后收起为胶囊（可再展开）
   } else if (evt.kind === 'error') {
     thinkRoundActive = false;
+    thinkRoundClosed = true;
     if (title && !thinkWaiting) title.textContent = '出错了';
     scheduleThinkCollapse(6000);
   } else if (evt.kind === 'tool' && title && !thinkWaiting) {

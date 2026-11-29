@@ -59,7 +59,7 @@ export const tool_computer_window_activate: ToolDef = {
   type: 'function',
   function: {
     name: 'computer_window_activate',
-    description: '把指定窗口恢复并切到前台（用于后续键盘/鼠标操作）。会弹确认。',
+    description: '把指定窗口恢复并切到前台（用于后续键盘/鼠标操作）。会弹确认：本轮对话的第一次电脑操作会弹一次确认，同轮后续操作不再重复确认。',
     parameters: { type: 'object', properties: { hwnd: selectorProps.hwnd }, required: ['hwnd'] },
   },
 };
@@ -68,7 +68,7 @@ export const tool_computer_ui_click: ToolDef = {
   type: 'function',
   function: {
     name: 'computer_ui_click',
-    description: '点击指定窗口里的控件：优先 InvokePattern，否则切前台后点击控件中心。会弹确认。',
+    description: '点击指定窗口里的控件：优先 InvokePattern，否则切前台后点击控件中心。会弹确认：本轮对话的第一次电脑操作会弹一次确认，同轮后续操作不再重复确认。',
     parameters: {
       type: 'object',
       properties: { ...selectorProps, button: { type: 'string', enum: ['left', 'right'], description: '默认 left' } },
@@ -81,7 +81,7 @@ export const tool_computer_ui_type: ToolDef = {
   type: 'function',
   function: {
     name: 'computer_ui_type',
-    description: '向指定输入框写入文字（优先 ValuePattern，否则聚焦后用剪贴板输入）；不传 selector 时输入到当前焦点。会弹确认。',
+    description: '向指定输入框写入文字；不传 selector 时输入到当前焦点。实现是真键盘 Unicode 输入（SendInput），Chromium/Electron 输入框也能进字；键盘被系统拦截时自动退回剪贴板粘贴。启动程序时：先 computer_key_press 发 "win" 打开开始菜单，再用本工具（不传 selector）输入程序名，最后 computer_key_press 发 "enter"。会弹确认：本轮对话的第一次电脑操作会弹一次确认，同轮后续操作不再重复确认。',
     parameters: {
       type: 'object',
       properties: { ...selectorProps, text: { type: 'string', description: '要输入的文字' } },
@@ -94,10 +94,17 @@ export const tool_computer_key_press: ToolDef = {
   type: 'function',
   function: {
     name: 'computer_key_press',
-    description: '发送键盘按键/组合键，例如 "ctrl+a"、"alt+tab"、"enter"、"f5"。会弹确认。',
+    description:
+      '发送键盘按键/组合键：单键 "win"（开始菜单键）、"enter"、"esc"、"tab"、"f5"，组合 "ctrl+a"、"alt+tab" 等。启动程序的标准流程：{"keys":"win","wait_after_ms":400} → computer_ui_type 输入程序名（如 Photoshop）→ {"keys":"enter"}。会弹确认：本轮对话的第一次电脑操作会弹一次确认，同轮后续操作不再重复确认。',
     parameters: {
       type: 'object',
-      properties: { keys: { type: 'string', description: '组合键字符串，+ 连接' } },
+      properties: {
+        keys: { type: 'string', description: '组合键字符串，+ 连接；单按修饰键（如 "win"）也会点按一次' },
+        wait_after_ms: {
+          type: 'number',
+          description: '发送后等待多少毫秒再返回（0~2000，默认 0）。发 "win" 后建议 400，等开始菜单/搜索框就绪。',
+        },
+      },
       required: ['keys'],
     },
   },
@@ -107,7 +114,7 @@ export const tool_computer_mouse_scroll: ToolDef = {
   type: 'function',
   function: {
     name: 'computer_mouse_scroll',
-    description: '在指定 DIP 坐标（或当前鼠标位置）滚动鼠标滚轮；delta>0 向上，<0 向下。会弹确认。',
+    description: '在指定 DIP 坐标（或当前鼠标位置）滚动鼠标滚轮；delta>0 向上，<0 向下。会弹确认：本轮对话的第一次电脑操作会弹一次确认，同轮后续操作不再重复确认。',
     parameters: {
       type: 'object',
       properties: {
@@ -124,7 +131,7 @@ export const tool_computer_screen_click: ToolDef = {
   type: 'function',
   function: {
     name: 'computer_screen_click',
-    description: '按屏幕 DIP 坐标单击/双击/右键（适合截图后视觉定位）。会弹确认。',
+    description: '按屏幕 DIP 坐标单击/双击/右键（适合截图后视觉定位）。会弹确认：本轮对话的第一次电脑操作会弹一次确认，同轮后续操作不再重复确认。',
     parameters: {
       type: 'object',
       properties: {

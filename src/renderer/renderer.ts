@@ -2715,12 +2715,27 @@ function closeAiModelPanel(): void {
 }
 
 /** 渲染内嵌模型列表（带过滤；点一项即填入输入框并收起） */
+/**
+ * 明显不是聊天模型的候选（实时/翻译/画图/语音/向量等）。
+ * 百炼等网关会把这类模型也列进 /models，选中后走 /chat/completions 只会 400；
+ * 渲染层不能 import 主进程模块，所以这里与 `chatClient.looksLikeNonChatModel` 共用同一套规则（改一处要同步）。
+ */
+function isLikelyNonChatModel(id: string): boolean {
+  const m = (id || '').trim().toLowerCase();
+  if (!m) return false;
+  return /realtime|-mt-|-mt$|^mt-|mt-uni|^wanx|^wan\d|cosyvoice|paraformer|(^|-)tts|embedding|rerank|^qwen-?image|^qwen-?video|^qwen-?audio|^flux|^stable-diffusion/.test(
+    m,
+  );
+}
+
 function renderAiModelList(filter = ''): void {
   const list = elementById<HTMLElement>('setting-ai-model-list');
   if (!list) return;
   const q = filter.trim().toLowerCase();
   const current = elementById<HTMLInputElement>('setting-ai-model')?.value.trim() ?? '';
   const hits = q ? aiModelAll.filter((m) => m.toLowerCase().includes(q)) : aiModelAll;
+  // 聊天模型排前面；实时/翻译/画图/语音/向量模型放最后并打标记——选了它们聊天只会 400。
+  const ordered = [...hits].sort((a, b) => Number(isLikelyNonChatModel(a)) - Number(isLikelyNonChatModel(b)));
   list.replaceChildren();
   if (!hits.length) {
     const empty = document.createElement('div');
@@ -2729,16 +2744,22 @@ function renderAiModelList(filter = ''): void {
     list.appendChild(empty);
     return;
   }
-  for (const id of hits.slice(0, 300)) {
+  for (const id of ordered.slice(0, 300)) {
+    const nonChat = isLikelyNonChatModel(id);
     const btn = document.createElement('button');
     btn.type = 'button';
     btn.className = `model-item${id === current ? ' is-current' : ''}`;
-    btn.textContent = id;
+    btn.textContent = nonChat ? `${id}（非聊天模型）` : id;
     btn.addEventListener('click', () => {
       const input = elementById<HTMLInputElement>('setting-ai-model');
       if (input) input.value = id;
       closeAiModelPanel();
-      setAiModelStatus(`已选择「${id}」——记得点最下面「保存设置」才会生效。`);
+      setAiModelStatus(
+        nonChat
+          ? `已选择「${id}」——它看起来是实时/翻译/画图/语音/向量模型，不能用于聊天（会报错）；建议换 qwen-flash / qwen-plus / qwen3-max。`
+          : `已选择「${id}」——记得点最下面「保存设置」才会生效。`,
+        nonChat,
+      );
     });
     list.appendChild(btn);
   }
@@ -2796,6 +2817,12 @@ async function refreshAiModelOptions(bridge: RendererBridge, openPanel = false):
     const current = elementById<HTMLInputElement>('setting-ai-model')?.value.trim() ?? '';
     if (current && !aiModelAll.includes(current)) {
       setAiModelStatus(`共 ${aiModelAll.length} 个可用模型；⚠️ 当前填的「${current}」不在列表里，点「▾ 选择模型」挑一个再保存。`, true);
+    } else if (current && isLikelyNonChatModel(current)) {
+      // 不要用"已拉取 N 个可用模型"把非聊天模型的红色警告覆盖掉（旧版就是这样，警告永远看不到）
+      setAiModelStatus(
+        `共 ${aiModelAll.length} 个可用模型；⚠️ 当前模型「${current}」不是聊天模型（实时/翻译/画图/语音/向量），发消息会报错；建议换 qwen-flash / qwen-plus / qwen3-max。`,
+        true,
+      );
     } else {
       setAiModelStatus(`已拉取 ${aiModelAll.length} 个可用模型（点「▾ 选择模型」展开挑选）。`);
     }

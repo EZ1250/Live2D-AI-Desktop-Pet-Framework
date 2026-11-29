@@ -16,17 +16,88 @@ class PetMouse
     [DllImport("user32.dll")]
     static extern void mouse_event(uint dwFlags, uint dx, uint dy, uint dwData, UIntPtr dwExtraInfo);
 
-    [DllImport("user32.dll")]
-    static extern void keybd_event(byte bVk, byte bScan, uint dwFlags, UIntPtr dwExtraInfo);
+
+    // SendInput：键盘注入（尤其 Unicode 逐字符输入）必须用它——keybd_event 不支持 KEYEVENTF_UNICODE，
+    // 用它发中文/文本会"命令成功但一个字都没进去"。
+    [StructLayout(LayoutKind.Sequential)]
+    struct MOUSEINPUT
+    {
+        public int dx;
+        public int dy;
+        public uint mouseData;
+        public uint dwFlags;
+        public uint time;
+        public IntPtr dwExtraInfo;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct KEYBDINPUT
+    {
+        public ushort wVk;
+        public ushort wScan;
+        public uint dwFlags;
+        public uint time;
+        public IntPtr dwExtraInfo;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct HARDWAREINPUT
+    {
+        public uint uMsg;
+        public ushort wParamL;
+        public ushort wParamH;
+    }
+
+    [StructLayout(LayoutKind.Explicit)]
+    struct INPUTUNION
+    {
+        [FieldOffset(0)] public MOUSEINPUT mi;
+        [FieldOffset(0)] public KEYBDINPUT ki;
+        [FieldOffset(0)] public HARDWAREINPUT hi;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct INPUT
+    {
+        public uint type;
+        public INPUTUNION u;
+    }
+
+    [DllImport("user32.dll", SetLastError = true)]
+    static extern uint SendInput(uint nInputs, INPUT[] pInputs, int cbSize);
+
+    const uint INPUT_KEYBOARD = 1;
+    static INPUT KeyInput(ushort vk, ushort scan, uint flags)
+    {
+        var input = new INPUT();
+        input.type = INPUT_KEYBOARD;
+        input.u.ki.wVk = vk;
+        input.u.ki.wScan = scan;
+        input.u.ki.dwFlags = flags;
+        return input;
+    }
+
+    /// <summary>发送一批键盘输入；被 UIPI/安全策略拦截时 SendInput 返回 0，必须报错而不是假装成功。</summary>
+    static void SendInputs(INPUT[] inputs)
+    {
+        if (inputs.Length == 0) return;
+        uint sent = SendInput((uint)inputs.Length, inputs, Marshal.SizeOf(typeof(INPUT)));
+        if (sent != inputs.Length)
+        {
+            throw new InvalidOperationException(
+                "键盘注入被系统拦截（SendInput 返回 " + sent + "/" + inputs.Length + "）。" +
+                "目标窗口可能以管理员权限运行（UIPI 会拦截普通权限进程的按键），请让目标以普通权限运行，或以管理员身份启动桌宠。");
+        }
+    }
 
     const uint MOUSEEVENTF_LEFTDOWN = 0x0002;
     const uint MOUSEEVENTF_LEFTUP = 0x0004;
     const uint MOUSEEVENTF_RIGHTDOWN = 0x0008;
     const uint MOUSEEVENTF_RIGHTUP = 0x0010;
-    const byte VK_CONTROL = 0x11;
-    const byte VK_V = 0x56;
     const uint MOUSEEVENTF_WHEEL = 0x0800;
     const uint MOUSEEVENTF_HWHEEL = 0x01000;
+    const uint KEYEVENTF_KEYUP = 0x0002;
+    const uint KEYEVENTF_UNICODE = 0x0004;
 
     [STAThread]
     static int Main(string[] args)
@@ -91,10 +162,7 @@ class PetMouse
                 try { if (Clipboard.ContainsText()) oldClipboard = Clipboard.GetText(); } catch { }
                 Clipboard.SetText(text);
                 Thread.Sleep(30);
-                keybd_event(VK_CONTROL, 0, 0, UIntPtr.Zero);
-                keybd_event(VK_V, 0, 0, UIntPtr.Zero);
-                keybd_event(VK_V, 0, 2, UIntPtr.Zero);
-                keybd_event(VK_CONTROL, 0, 2, UIntPtr.Zero);
+                SendCombo("ctrl+v"); // 用 SendInput 发 Ctrl+V（keybd_event 在部分目标/Unicode 场景不生效）
                 Thread.Sleep(450);
                 for (int i = 0; i < 3; i++)
                 {
@@ -109,6 +177,14 @@ class PetMouse
                     catch { }
                     Thread.Sleep(120);
                 }
+            }
+            if (command == "typeuni")
+            {
+                // 逐字符 Unicode 注入（KEYEVENTF_UNICODE）：不碰剪贴板，Chromium/Electron 输入框也能进字。
+                // 之前只提供剪贴板粘贴，"工具返回成功但框里没字"就是这类目标上粘贴没生效导致的。
+                if (args.Length < 2) return 6;
+                string uni = Encoding.UTF8.GetString(Convert.FromBase64String(args[1]));
+                TypeUnicode(uni);
             }
             return 0;
         }
@@ -169,14 +245,63 @@ class PetMouse
             if (vk == 0x11 || vk == 0x10 || vk == 0x12 || vk == 0x5B) modifiers.Add(vk);
             else keys.Add(vk);
         }
-        if (keys.Count == 0) return;
-        foreach (var m in modifiers) keybd_event(m, 0, 0, UIntPtr.Zero);
+        if (keys.Count == 0)
+        {
+            // 只给了修饰键（如 "win"）：点按一下再松开。
+            // 用于"打开开始菜单 → 输入程序名 → 回车"这种不依赖视觉的启动流程；
+            // 旧实现直接 return，导致 computer_key_press 发 win 静默无效果。
+            if (modifiers.Count == 1)
+            {
+                var tap = new[] {
+                    KeyInput(modifiers[0], 0, 0),
+                    KeyInput(modifiers[0], 0, KEYEVENTF_KEYUP),
+                };
+                SendInputs(tap);
+            }
+            return;
+        }
+        var inputs = new System.Collections.Generic.List<INPUT>();
+        foreach (var m in modifiers) inputs.Add(KeyInput(m, 0, 0));
         foreach (var k in keys)
         {
-            keybd_event(k, 0, 0, UIntPtr.Zero);
-            keybd_event(k, 0, 2, UIntPtr.Zero);
+            inputs.Add(KeyInput(k, 0, 0));
+            inputs.Add(KeyInput(k, 0, KEYEVENTF_KEYUP));
         }
-        for (int i = modifiers.Count - 1; i >= 0; i--) keybd_event(modifiers[i], 0, 2, UIntPtr.Zero);
+        for (int i = modifiers.Count - 1; i >= 0; i--) inputs.Add(KeyInput(modifiers[i], 0, KEYEVENTF_KEYUP));
+        SendInputs(inputs.ToArray());
+    }
+
+    /// <summary>逐字符 Unicode 注入：不依赖剪贴板/输入法，Chromium/Electron 输入框也能进字。</summary>
+    static void TypeUnicode(string text)
+    {
+        var pending = new System.Collections.Generic.List<INPUT>();
+        foreach (char c in text)
+        {
+            if (c == '\r')
+            {
+                pending.Add(KeyInput(0x0D, 0, 0));
+                pending.Add(KeyInput(0x0D, 0, KEYEVENTF_KEYUP));
+            }
+            else if (c == '\n')
+            {
+                continue; // 换行由 \r 处理
+            }
+            else
+            {
+                pending.Add(KeyInput(0, c, KEYEVENTF_UNICODE));
+                pending.Add(KeyInput(0, c, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP));
+            }
+            if (pending.Count >= 40)
+            {
+                SendInputs(pending.ToArray());
+                pending.Clear();
+                Thread.Sleep(15);
+            }
+        }
+        if (pending.Count > 0)
+        {
+            SendInputs(pending.ToArray());
+        }
     }
 
     static bool IsFocusedEditable()

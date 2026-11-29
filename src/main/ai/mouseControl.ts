@@ -46,7 +46,7 @@ function runHelperCapture(args: string[], timeoutMs = 2500): Promise<string> {
       try { child.kill(); } catch (e) { console.warn('[mouse] kill helper failed:', (e as Error).message); }
       cleanup();
       reject(new Error('鼠标控制超时'));
-    }, Math.max(500, Math.min(5000, timeoutMs)));
+    }, Math.max(500, Math.min(15000, timeoutMs)));
     let stdout = '';
     let stderr = '';
     child.stdout?.on('data', (chunk: Buffer) => { stdout += chunk.toString('utf8'); });

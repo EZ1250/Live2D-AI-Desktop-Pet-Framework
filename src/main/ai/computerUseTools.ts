@@ -130,24 +130,53 @@ export async function executeComputerTool(name: string, rawArgs: unknown): Promi
       return JSON.stringify(data);
     }
     case 'computer_ui_type': {
-      const text = String(args.text ?? '');
+      // 与 mouseControl.typeText 保持同一上限（4000 字）：超长文本会拼出超长命令行参数、注入也很慢
+      const text = Array.from(String(args.text ?? '')).slice(0, 4000).join('');
       if (!text) return 'text 不能为空。';
+      // 有 selector 时先聚焦目标控件；不先 setvalue——某些前端控件（Chromium/Electron）会"返回成功但字没进去"。
       if (hwnd && args.name) {
         try {
-          const data = await runUi(['setvalue', String(hwnd), ...selectorArgs(args), b64(text)]);
-          if (data) return JSON.stringify(data);
+          await runUi(['focus', String(hwnd), ...selectorArgs(args)]);
+        } catch (err) {
+          // 聚焦失败不阻断（可能控件无 UIA），但要留下日志：接下来会输入到当前焦点，可能打错地方
+          console.warn('[computer] 聚焦目标控件失败，将向当前焦点输入：', err instanceof Error ? err.message : String(err));
+        }
+        await new Promise<void>((resolve) => setTimeout(resolve, 120));
+      }
+      const encoded = b64(text);
+      // 没有 selector 时是"往当前焦点盲打"：先确认焦点是不是可编辑控件，不对就明确提示（别假报成功）
+      let focusHint = '';
+      if (!(hwnd && args.name)) {
+        try {
+          if ((await runPetMouse(['is-editable'], 1500)).trim() !== '1')
+            focusHint = '（注意：当前焦点看起来不是可编辑控件，若没输进去请先点一下输入框）';
         } catch {
-          // ValuePattern 不可用时回退到焦点 + 剪贴板输入
-          await runUi(['focus', String(hwnd), ...selectorArgs(args)]).catch(() => null);
+          /* 老 helper 不支持就忽略 */
         }
       }
-      await runPetMouse(['text', b64(text)], 4000);
-      return `已输入 ${Array.from(text).length} 个字符`;
+      try {
+        // Unicode 注入（SendInput）：按真键盘输入，Chromium/Electron 输入框也能进字
+        await runPetMouse(['typeuni', encoded], 10000);
+        return `已通过键盘输入 ${Array.from(text).length} 个字符（目标：当前焦点）${focusHint}`;
+      } catch (err) {
+        const first = err instanceof Error ? err.message : String(err);
+        // 退路：剪贴板粘贴（少数老控件不吃 Unicode 注入）
+        try {
+          await runPetMouse(['text', encoded], 8000);
+          return `已用剪贴板粘贴输入 ${Array.from(text).length} 个字符（键盘注入不可用：${first}）`;
+        } catch (err2) {
+          const second = err2 instanceof Error ? err2.message : String(err2);
+          throw new Error(`键盘输入失败：${first}；剪贴板粘贴也失败：${second}`);
+        }
+      }
     }
     case 'computer_key_press': {
       const keys = String(args.keys ?? '').trim();
-      if (!keys) return 'keys 不能为空，例如 "ctrl+a" 或 "enter"。';
+      if (!keys) return 'keys 不能为空，例如 "win"、"ctrl+a" 或 "enter"。';
       await runPetMouse(['key', keys], 3000);
+      // 可选延时：发 "win" 后等开始菜单/搜索框就绪再输入程序名（避免粘贴打空）
+      const waitMs = Math.max(0, Math.min(2000, Math.round(num(args.wait_after_ms, 0))));
+      if (waitMs > 0) await new Promise<void>((resolve) => setTimeout(resolve, waitMs));
       return `已发送按键：${keys}`;
     }
     case 'computer_mouse_scroll': {

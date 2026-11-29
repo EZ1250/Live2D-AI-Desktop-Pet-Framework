@@ -463,6 +463,16 @@ async function populateSettings(bridge: RendererBridge): Promise<void> {
     const input = elementById<HTMLInputElement>(id);
     if (input && value !== undefined) input.value = String(value);
   }
+  // 旧配置/手动输入里可能是实时/翻译/画图/语音/向量模型（百炼的 /models 会把它们也列出来）：
+  // 设置页直接标红说明，别等到发消息才看到"不是聊天模型"。
+  const aiModelInput = elementById<HTMLInputElement>('setting-ai-model');
+  if (aiModelInput && aiModelInput.value.trim() && isLikelyNonChatModel(aiModelInput.value)) {
+    setAiModelStatus(
+      `当前模型「${aiModelInput.value.trim()}」不是聊天模型（实时/翻译/画图/语音/向量等，走别的接口），发消息会报错；` +
+        '请换成 qwen-flash / qwen-plus / qwen3-max，需要图片直读用 qwen3-vl-plus。',
+      true,
+    );
+  }
   const voiceRoute = elementById<HTMLSelectElement>('setting-voice-route');
   if (voiceRoute) voiceRoute.value = settings.voiceRoute ?? 'auto';
   const confirmBox = elementById<HTMLInputElement>('setting-confirm-tools');

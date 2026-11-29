@@ -133,6 +133,89 @@ export function pickVisionModelFromList(ids: string[]): string {
   return [...candidates].sort((a, b) => score(b) - score(a))[0];
 }
 
+// ------------------------------------------------------------------ 多模态直读（image_url）
+
+/** 一条要直接随请求发给多模态聊天模型的图片。 */
+export interface ImageDataPart {
+  name: string;
+  mime: string;
+  /** data:<mime>;base64,…（OpenAI 兼容的 image_url 接受 data URL） */
+  dataUrl: string;
+}
+
+/** OpenAI 兼容的多模态 content part（只用到 text / image_url 两种）。 */
+export type ChatContentPart = { type: 'text'; text: string } | { type: 'image_url'; image_url: { url: string } };
+
+/** 直传图片的合计上限：data URL 会膨胀约 4/3，太大容易被网关拒或拖慢请求。 */
+export const MAX_DIRECT_IMAGE_TOTAL_BYTES = 20 * 1024 * 1024;
+
+/**
+ * 是否把图片作为多模态 content 直接发给聊天模型（而不是先转述成文字）。
+ *  - 视觉路由=「聊天模型直读」：是（用户明确要求；失败时错误提示会引导改回自动）；
+ *  - 视觉路由=「只用指定视觉模型」：否（走转述）；
+ *  - 自动：聊天模型本身是视觉/多模态模型时直读，否则走视觉模型转述。
+ */
+export function shouldSendImagesDirect(settings: AppSettings): boolean {
+  const route = settings.visionRoute === 'chat' || settings.visionRoute === 'custom' ? settings.visionRoute : 'auto';
+  if (route === 'custom') return false;
+  const chatModel = (settings.aiModel ?? '').trim();
+  // 实时/语音/向量模型名字里也可能带 omni/audio，但它们不是聊天模型，别误判成"可以直读"
+  if (/(realtime|audio|tts|asr|embedding|rerank)/i.test(chatModel)) return false;
+  if (route === 'chat') return true;
+  return isVisionModelName(chatModel);
+}
+
+/** 把本地图片读成 data URL（超限/读失败抛可读错误，不静默丢图）。 */
+export function buildDirectImageParts(images: Array<{ path: string; name: string; mime: string }>): ImageDataPart[] {
+  let total = 0;
+  const parts: ImageDataPart[] = [];
+  for (const img of images) {
+    const mime = img.mime || mimeForName(img.name) || 'image/png';
+    let size = 0;
+    try {
+      size = fs.statSync(img.path).size;
+    } catch {
+      throw new Error(`读取图片失败：${img.name}`);
+    }
+    if (size > MAX_IMAGE_BYTES) {
+      throw new Error(`「${img.name}」超过 ${Math.round(MAX_IMAGE_BYTES / 1024 / 1024)}MB，无法作为多模态图片直接发送`);
+    }
+    total += size;
+    if (total > MAX_DIRECT_IMAGE_TOTAL_BYTES) {
+      throw new Error(`图片合计超过 ${Math.round(MAX_DIRECT_IMAGE_TOTAL_BYTES / 1024 / 1024)}MB，请分批发送或先压缩图片`);
+    }
+    const b64 = readFileBase64(img.path, MAX_IMAGE_BYTES);
+    if (!b64) throw new Error(`读取图片失败：${img.name}`);
+    parts.push({ name: img.name, mime, dataUrl: `data:${mime};base64,${b64}` });
+  }
+  return parts;
+}
+
+/**
+ * 把图片塞进**最后一条 user 消息**的 content（多模态 content 数组）。
+ * 历史记录仍保持纯文本（不把 base64 存进上下文），只影响本次请求；工具循环里每一轮请求
+ * 都会经过这里，所以同一轮内模型始终能"看到"图片。
+ */
+export function injectImagesIntoMessages<T extends { role?: unknown; content?: unknown }>(
+  messages: T[],
+  parts: ImageDataPart[],
+): T[] {
+  if (!parts.length || !Array.isArray(messages) || !messages.length) return messages;
+  const out = messages.slice();
+  for (let i = out.length - 1; i >= 0; i -= 1) {
+    const m = out[i];
+    if (!m || m.role !== 'user') continue;
+    const text = typeof m.content === 'string' ? m.content : '';
+    const content: ChatContentPart[] = [
+      { type: 'text', text },
+      ...parts.map((p) => ({ type: 'image_url' as const, image_url: { url: p.dataUrl } })),
+    ];
+    out[i] = { ...m, content } as T;
+    break;
+  }
+  return out;
+}
+
 // ------------------------------------------------------------------ /models 探测
 
 const modelListCache = new Map<string, { at: number; ids: string[] }>();
@@ -235,13 +318,15 @@ export function checkMediaCompatibilityCore(
   const visionRoute = settings.visionRoute === 'chat' || settings.visionRoute === 'custom' ? settings.visionRoute : 'auto';
   const visionName = mode === 'api' && hasVisionApi ? resolveVisionModel(settings, availableModels) : '';
   const visionReady = mode === 'api' && hasVisionApi && !!visionName;
+  // 图片路由的唯一判定：与真正发送时的 shouldSendImagesDirect 保持一致，
+  // 否则会出现"兼容检查说不行、其实想直读"或"兼容检查说直发、实际走转述"（两套规则真踩过）。
+  const directImages = mode === 'api' && shouldSendImagesDirect(settings);
   // 视觉模型可用性的精细状态（用于给不同提示）：
-  // 'direct'(聊天模型本身视觉) / 'ok'(有可用视觉模型转述) / 'no-model'(端点明确没有)
+  // 'direct'(聊天模型直读) / 'ok'(有可用视觉模型转述) / 'no-model'(端点明确没有)
   // / 'bad-explicit'(设置里填的视觉模型不在列表) / 'unknown'(列表拉不到)
   let visionState: 'direct' | 'ok' | 'no-model' | 'bad-explicit' | 'unknown' = 'unknown';
-  if (chatIsVision && hasVisionApi && visionRoute !== 'custom') visionState = 'direct';
+  if (directImages) visionState = 'direct';
   else if (!hasVisionApi) visionState = 'unknown';
-  else if (visionRoute === 'chat' && !chatIsVision) visionState = 'no-model';
   else if (visionRoute === 'custom' && !explicitVision) visionState = 'no-model';
   else if (availableModels && availableModels.length) {
     if (explicitVision && visionRoute !== 'chat') {
@@ -280,6 +365,10 @@ export function checkMediaCompatibilityCore(
     };
   }
   const totalBytes = attachments.reduce((sum, a) => sum + Math.max(0, a.size), 0);
+  /** 图片合计字节数：直读路由另有更小的 20MB 上限，要在兼容检查这里就拦住 */
+  const imageTotalBytes = attachments
+    .filter((a) => a.kind === 'image')
+    .reduce((sum, a) => sum + Math.max(0, a.size), 0);
   if (totalBytes > MAX_TOTAL_ATTACHMENT_BYTES) {
     return {
       ok: false,
@@ -300,7 +389,18 @@ export function checkMediaCompatibilityCore(
       if (mode === 'dsh') {
         items.push({ attachment: att, status: 'ok', route: dshImageRoute() });
       } else if (visionState === 'direct') {
-        items.push({ attachment: att, status: 'ok', route: '直接发送给视觉模型' });
+        // 直读上限（合计 20MB）要在这里就拦住：只走 MAX_TOTAL_ATTACHMENT_BYTES(40MB) 的话，
+        // 几张 12MB 图能过兼容检查，却在真正 buildDirectImageParts 时抛错（发送必失败）。
+        if (imageTotalBytes > MAX_DIRECT_IMAGE_TOTAL_BYTES) {
+          items.push({
+            attachment: att,
+            status: 'unsupported',
+            route: '—',
+            hint: `图片直读合计上限 ${Math.round(MAX_DIRECT_IMAGE_TOTAL_BYTES / 1024 / 1024)}MB（当前 ${Math.round(imageTotalBytes / 1024 / 1024)}MB），请分批发送，或把视觉路由改成「只用指定视觉模型」（转述后文字传给聊天模型）。`,
+          });
+        } else {
+          items.push({ attachment: att, status: 'ok', route: '直接发送给视觉模型' });
+        }
       } else if (visionState === 'ok') {
         items.push({
           attachment: att,
@@ -498,6 +598,8 @@ export async function transcribeAudioAttachments(settings: AppSettings, audio: A
 export interface PreparedAttachments {
   /** 拼进对话的文本（原消息 + 附件说明/转写） */
   promptText: string;
+  /** API 多模态直读：随本次请求直接发布的图片（历史/后续轮次不保存 base64） */
+  imageParts?: ImageDataPart[];
   /** 不兼容/转换失败时的错误（存在时不要发送，直接提示用户） */
   blockedError?: string;
 }
@@ -513,7 +615,7 @@ function readTextInline(filePath: string, limit = MAX_TEXT_INLINE): string {
   }
 }
 
-/** API 模式：构造最终 prompt（图片→视觉转述；音频→ASR；文本→内联；其它→路径）。 */
+/** API 模式：构造最终 prompt（图片→多模态直读或视觉转述；音频→ASR；文本→内联；其它→路径）。 */
 export async function prepareAttachmentsForApi(
   settings: AppSettings,
   attachments: AttachmentRef[],
@@ -522,19 +624,25 @@ export async function prepareAttachmentsForApi(
   const model = (settings.aiModel ?? '').trim();
   const sections: string[] = [];
   const dirApi = '（可用 read_file 等工具按路径读取；回复时不要臆测内容）';
+  let imageParts: ImageDataPart[] = [];
   try {
     const images = attachments.filter((a) => a.kind === 'image');
     if (images.length) {
-      if (isVisionModelName(model)) {
-        // 聊天模型本身就是视觉模型：走「视觉转述」也可以，但直接让它看更好——这里仍转述以统一历史与工具循环。
-        // （说明：转述由同一模型完成，等价于它看到了图片；好处是工具循环/上下文不引入多模态消息。）
-        const descs = await describeImages(settings, images);
-        sections.push(`【图片自动识别】\n${descs.map((d, i) => `图${i + 1}（${images[i].name}）：${d}`).join('\n')}`);
+      if (shouldSendImagesDirect(settings)) {
+        // 多模态直读：图片作为 image_url 随请求直接发给聊天模型（视觉路由=聊天模型直读，或
+        // 自动且聊天模型本身是视觉模型）。历史仍是纯文本，base64 不进上下文。
+        imageParts = buildDirectImageParts(
+          images.map((a) => ({ path: a.path, name: a.name, mime: a.mime || mimeForName(a.name) })),
+        );
+        sections.push(
+          `【图片】共 ${images.length} 张，已随这条消息直接发送给模型（多模态直读）：${images.map((i) => i.name).join('、')}`,
+        );
       } else {
         const descs = await describeImages(settings, images);
+        const via = resolveVisionModel(settings);
+        const why = isVisionModelName(model) ? '' : `（当前模型不支持图片，已用 ${via} 识别）`;
         sections.push(
-          `【图片自动识别（当前模型不支持图片，已用 ${resolveVisionModel(settings)} 识别）】\n` +
-            descs.map((d, i) => `图${i + 1}（${images[i].name}）：${d}`).join('\n'),
+          `【图片自动识别${why}】\n` + descs.map((d, i) => `图${i + 1}（${images[i].name}）：${d}`).join('\n'),
         );
       }
     }
@@ -568,7 +676,7 @@ export async function prepareAttachmentsForApi(
   if (promptText.length > MAX_PROMPT_CHARS) {
     promptText = `${promptText.slice(0, MAX_PROMPT_CHARS)}\n…（附件内容过长，已截断）`;
   }
-  return { promptText };
+  return imageParts.length ? { promptText, imageParts } : { promptText };
 }
 
 /** DSH 模式：附件全部复制到 bridge/inbox，prompt 里给路径/类型/大小和读取提示；音频先 ASR。 */

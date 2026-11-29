@@ -28,9 +28,9 @@
 | `computer_mouse_scroll` | 滚轮滚动（可选 DIP 坐标） | 否 |
 | `computer_screen_click` | 按 DIP 屏幕坐标点击/双击/右键 | 否 |
 
-- 动作类工具在 `mainImpl.executeComputerTool` 中弹用户确认；只读工具直接执行。
-- 截图复用现有 `screen_capture`；活动窗口复用 `active_window_get`；启动应用复用 `open_path`/`shell_run`。
-- 超时：computer_* 在 ChatClient 中放宽到 120s。
+- 动作类工具在 `mainImpl.executeComputerTool` 中弹用户确认：**按一轮对话确认一次**（本轮第一次动作弹一次，同轮后续不再弹；用户拒绝后本轮不再执行），只读工具（列窗口/控件树/查找）不弹。
+- 截图复用现有 `screen_capture`；活动窗口复用 `active_window_get`；**启动程序也走 `computer_*`**：`computer_key_press` 发 `win`（`wait_after_ms≈400`）→ `computer_ui_type` 输入程序名 → `computer_key_press` 发 `enter`；或 `computer_list_windows`/`computer_ui_find` 找桌面/开始菜单图标后点击（桌面图标用 `computer_screen_click` 的 `double:true`）。不要用 `shell_run` + `Start-Process -Verb RunAs`（提权会被危险命令规则拦下）。
+- 超时：`computer_*` / `screen_capture` 在 ChatClient 中放宽到 150s（必须大于确认框的 120s 等待，否则会出现"确认框还开着、工具已超时"）。
 
 ## 3. 辅助程序
 
@@ -60,4 +60,4 @@ csc /target:exe /out:PetUi.exe /r:System.Drawing.dll /r:System.Windows.Forms.dll
 - 前台切换可能被 Windows 阻止；
 - 剪贴板文字注入会短暂占用剪贴板；
 - 辅助程序未签名，安全软件可能拦截；
-- 动作类工具默认每次确认。
+- 动作类工具按**一轮对话**确认一次（本轮第一次动作弹一次；拒绝后本轮不再执行；`ask_user`/确认类工具的等待上限 120s，工具层超时 150s）。

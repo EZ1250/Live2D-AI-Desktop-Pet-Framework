@@ -1030,8 +1030,8 @@ export interface ElectronAPI {
   onAskQuestion?(cb: (payload: { id: string; question: string; options: Array<{ label: string; description?: string }> }) => void): () => void;
   /** 提交对提问的回答（选项或自由文本）。 */
   askAnswer(payload: { id: string; selected?: string[]; text?: string }): Promise<{ ok: boolean; error?: string }>;
-  /** 订阅"提问已失效"（超时/退出）：渲染层应收起提问框、结束等待态。 */
-  onAskCancel?(cb: () => void): () => void;
+  /** 订阅"提问已失效"（超时/退出）：渲染层应收起提问框、结束等待态；带 id 时只关对应那条。 */
+  onAskCancel?(cb: (payload?: { id?: string }) => void): () => void;
   /** 订阅 AI 思考过程事件（推理内容 + 工具调用步骤），用于“思考浮窗”。 */
   onThink?(cb: (evt: { kind: 'start' | 'reasoning' | 'tool' | 'result' | 'done' | 'error'; text: string; tool?: string }) => void): () => void;
   /** 订阅自主任务运行详情（开始/完成实时更新对话信息）。 */

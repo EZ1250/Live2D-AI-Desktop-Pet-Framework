@@ -35,10 +35,12 @@ import type { DshMcpEndpoint } from './dshMcpPatch';
 import {
   checkMediaCompatibility,
   DSH_MEDIA_OUT_INSTRUCTION,
+  injectImagesIntoMessages,
   mediaPayloadForFile,
   parseMediaMarkers,
   prepareAttachmentsForApi,
   prepareAttachmentsForDsh,
+  type ImageDataPart,
 } from './mediaAttachments';
 import { loadMemoryText } from './memory';
 import { MEDIA_ACTIONS } from './mediaTools';
@@ -64,6 +66,8 @@ export interface ChatHandlers {
   onChunk(delta: string): void;
   onDone(full: string, usage?: ChatUsage): void;
   onError(message: string): void;
+  /** 正在跑的一轮被新消息/设置变更/退出取消：主进程要据此收尾轮次（否则思考浮窗永不收起） */
+  onAbort?(): void;
   /** 思考过程事件（推理内容 / 工具步骤 / 完成）：供"思考浮窗"实时展示 */
   onThink?(evt: { kind: 'start' | 'reasoning' | 'tool' | 'result' | 'done' | 'error'; text: string; tool?: string }): void;
   /** AI 回发给用户的媒体卡片（图片/音频/文件；main 转发 IPC_CHAT_MEDIA 给渲染层） */
@@ -110,30 +114,115 @@ const TOOL_TIMEOUT_MS = 10_000;
  * 模型拿到假的失败回执后会重试（再弹一次确认框）甚至谎报成功，用户看到的就是"工具调用错误两回"。
  */
 const TOOL_TIMEOUT_CONFIRM_MS = 150_000;
-/** 命令类工具：devShell 自己最长 300s，外层给它留足 */
-const TOOL_TIMEOUT_SHELL_MS = 330_000;
+/** 命令类工具：devShell 自己最长 300s + 可能先等 120s 确认，外层给它留足 */
+const TOOL_TIMEOUT_SHELL_MS = 450_000;
+/** MCP 外部工具：120s 确认 + 远端最长 60s，留足；否则会"工具已超时、远端还在跑" */
+const TOOL_TIMEOUT_MCP_MS = 300_000;
+/** 其它耗时工具的单次超时（默认 10s 明显不够） */
+const SLOW_TOOL_TIMEOUTS: Record<string, number> = {
+  agent_task: 15 * 60_000, // 子代理最多 6 步 × 120s，给到 15 分钟
+  translate_text: 90_000,
+  mail_check: 90_000,
+  mail_compose: 60_000,
+  weather_get: 20_000,
+};
 const CONFIRM_TOOLS = new Set([
   'workspace_write',
   'workspace_edit',
   'workspace_mkdir',
   'web_fetch',
 ]);
+/**
+ * 会在执行中弹"等用户回答/确认"的其它工具（提问、计划批准、切换工作区、截屏、
+ * 以及 confirmTools 开启时会二次确认的轻量写工具）。
+ * 它们的超时必须 > askUser 的 120s 等待，否则工具层会先报"执行超时"，
+ * 模型就会像用户看到的那样谎报"120 秒没人点"，可实际 10 秒就断了。
+ */
+const USER_CONFIRM_TOOLS = new Set([
+  'ask_user',
+  'plan_propose',
+  'workspace_set_root',
+  'screen_capture',
+  'todo_add',
+  'todo_add_many',
+  'todo_remove',
+  'todo_toggle',
+  'todo_update',
+  'todo_clear_done',
+  'note_add',
+  'set_reminder',
+  'reminder_cancel',
+  'open_settings',
+  'set_emotion',
+  'play_motion',
+]);
 const SHELL_TOOLS = new Set(['shell_run', 'shell_bg', 'shell_output', 'shell_kill']);
-/** 按工具类型取执行超时（等待用户确认的时间不能被算成执行超时） */
+/** 按工具类型取执行超时（等待用户确认/回答的时间不能被算成执行超时） */
 function toolTimeoutMs(name: string): number {
-  if (name.startsWith('computer_')) return 120_000;
-  if (name.startsWith(TOOL_PREFIX_MCP)) return TOOL_TIMEOUT_CONFIRM_MS; // MCP：确认等待 + 远端执行
+  if (name.startsWith('computer_')) return TOOL_TIMEOUT_CONFIRM_MS;
+  if (name.startsWith(TOOL_PREFIX_MCP)) return TOOL_TIMEOUT_MCP_MS; // MCP：确认等待 + 远端执行
   if (SHELL_TOOLS.has(name)) return TOOL_TIMEOUT_SHELL_MS;
   if (CONFIRM_TOOLS.has(name)) return TOOL_TIMEOUT_CONFIRM_MS;
+  if (USER_CONFIRM_TOOLS.has(name)) return TOOL_TIMEOUT_CONFIRM_MS;
+  if (Object.prototype.hasOwnProperty.call(SLOW_TOOL_TIMEOUTS, name)) return SLOW_TOOL_TIMEOUTS[name];
   return TOOL_TIMEOUT_MS;
 }
 /** MCP 工具名前缀（与 ai/mcpClient.ts 的 makePublicToolName 保持一致） */
 const TOOL_PREFIX_MCP = 'mcp__';
 
-/** 单轮最多几次工具调用（多步任务：读→查环境→写→跑→验证→修，8 次根本不够） */
-const MAX_TOOL_CALLS = 40;
-/** 单轮最多几个"模型↔工具"往返 */
-const MAX_TOOL_ROUNDS = 20;
+/**
+ * 工具循环上下文裁剪的纯函数版本（导出供单测；不依赖 ChatClient 实例）。
+ * 受保护前缀 = system + **本轮用户请求**（用对象引用定位，它可能不在 index 1，前面还有多轮历史）；
+ * 先删本轮请求之前的旧历史，再从"本轮请求之后的第一整步"开始删（assistant + 紧随的 tool），
+ * 绝不留下缺 assistant 的孤儿 tool 消息（协议会 400），也绝不动本轮请求。
+ */
+export function trimToolLoopMessagesForBudget(
+  messages: ChatMessage[],
+  budgetTokens: number,
+  requestMessage?: ChatMessage,
+): void {
+  const budget = Math.max(256, budgetTokens);
+  const cost = (): number =>
+    messages.reduce((sum, m) => {
+      const content = typeof m.content === 'string' ? m.content : '';
+      const calls = m.tool_calls ? JSON.stringify(m.tool_calls) : '';
+      return sum + estimateTokens(content) + estimateTokens(calls);
+    }, 0);
+  let requestIdx = requestMessage ? messages.indexOf(requestMessage) : -1;
+  if (requestIdx < 1) {
+    for (let i = messages.length - 1; i >= 1; i -= 1) {
+      if (messages[i].role === 'user') {
+        requestIdx = i;
+        break;
+      }
+    }
+  }
+  if (requestIdx < 1) return;
+  let guard = 0;
+  // 1) 先删本轮请求之前的旧历史（保留 system 与本轮请求）
+  while (requestIdx > 1 && cost() > budget && guard++ < 200) {
+    messages.splice(1, 1);
+    requestIdx -= 1;
+  }
+  // 2) 仍超预算：从本轮请求之后的第一个整步开始删；至少给"当前步骤"留 assistant+tool
+  guard = 0;
+  while (cost() > budget && guard++ < 200) {
+    const start = requestIdx + 1;
+    if (messages.length <= start + 2) break; // 只剩当前步骤：不能再删
+    if (messages[start].role === 'tool') break; // 结构异常：保守停止
+    let end = start + 1;
+    while (end < messages.length && messages[end].role === 'tool') end += 1;
+    if (end >= messages.length) break;
+    messages.splice(start, end - start);
+  }
+}
+
+/** 单轮最多几次工具调用（多步任务：读→查环境→写→跑→验证→修，次数要够；和步数一起放宽到 100） */
+const MAX_TOOL_CALLS = 100;
+/** 单次模型回复里最多并行执行几个工具（防止一次几十个调用把上下文/确认流程打爆；超出的逐个回"未执行"） */
+const MAX_CALLS_PER_STEP = 8;
+/** 单轮最多几个"模型↔工具"往返（50 步：长任务别在 20 步就被腰斩；上下文由 trimToolLoopMessages 兜住） */
+const MAX_TOOL_ROUNDS = 50;
 /** 情景提示词注入预算：默认 2400 字（旧值 800 对多任务场景太少，看不出"最近在做什么"） */
 const SCENARIO_PROMPT_BUDGET_CHARS = 2400;
 /** system 超体积预算时的降档顺序：先缩情景提示词，再整段省略 */
@@ -418,7 +507,51 @@ export function ensureAppSettingsFile(): void {
 }
 
 /** 估算 token 数，用于控制上下文长度。 */
-/** 把服务端返回的原始错误翻成人话（尤其是"模型不存在"这种一填错就全废的情况）。 */
+/**
+ * 从 HTTP 错误响应里拼出可诊断的一句话。
+ * 兼容两种形状：OpenAI（`{"error":{"message":…,"code":…}}`）与百炼/DashScope（有时是顶层
+ * `{"code":…,"message":…,"request_id":…}`）。带上 status/code/request_id 才能让
+ * {@link friendlyAiError} 判断"额度耗尽 / 模型不适用 / Key 无效"。
+ */
+export function describeHttpError(status: number, rawBody: string): string {
+  let code = '';
+  let message = '';
+  let requestId = '';
+  const text = (rawBody || '').trim();
+  try {
+    const j = JSON.parse(text) as {
+      error?: { message?: unknown; code?: unknown; type?: unknown };
+      code?: unknown;
+      message?: unknown;
+      request_id?: unknown;
+      requestId?: unknown;
+    };
+    const err = j && typeof j === 'object' ? j : {};
+    const pick = (v: unknown): string => (typeof v === 'string' ? v.trim() : '');
+    message = pick(err.error?.message) || pick(err.message);
+    code = pick(err.error?.code) || pick(err.error?.type) || pick(err.code);
+    requestId = pick(err.request_id) || pick(err.requestId);
+  } catch {
+    message = text.slice(0, 300);
+  }
+  const head = `AI 服务错误(${status})`;
+  const details: string[] = [];
+  if (code) details.push(`code=${code}`);
+  if (message) details.push(message);
+  if (requestId) details.push(`request_id=${requestId}`);
+  return details.length ? `${head}: ${details.join(' · ')}` : `${head}: ${text.slice(0, 200) || '（响应体为空）'}`;
+}
+
+/** 明显不是聊天模型的候选（实时/翻译/画图/语音/向量等；连通用的 /chat/completions 会直接 400）。 */
+export function looksLikeNonChatModel(model: string): boolean {
+  const m = (model || '').trim().toLowerCase();
+  if (!m) return false;
+  return /realtime|-mt-|-mt$|^mt-|mt-uni|^wanx|^wan\d|cosyvoice|paraformer|(^|-)tts|embedding|rerank|^qwen-?image|^qwen-?video|^qwen-?audio|^flux|^stable-diffusion/.test(
+    m,
+  );
+}
+
+/** 把服务端返回的原始错误翻成人话（尤其是"额度耗尽 / 模型不适用 / Key 无效"这种一填错就全废的情况）。 */
 export function friendlyAiError(rawMessage: string, model: string): string {
   const msg = (rawMessage || '').trim();
   const m = model || '（未设置）';
@@ -429,11 +562,38 @@ export function friendlyAiError(rawMessage: string, model: string): string {
       '本网关实测可用的例子：qwen-flash（快而省）、qwen3-coder-480b-a35b-instruct（写代码/多步任务）、qwen3-max（最强通用）。'
     );
   }
-  if (/401|403|invalid[\s_-]*api[\s_-]*key|unauthorized|authentication/i.test(msg)) {
+  // 额度问题必须排在鉴权前面：百炼额度耗尽是 403，但和"Key 无效"是两回事。
+  if (/free[\s_-]*quota|quota[\s_-]*(exhaust|exceed|insufficient)|insufficient_quota|arrearage|arrears|欠费|额度|余额不足/i.test(msg)) {
+    return (
+      `API Key 的免费额度/余额已耗尽（服务端原话：${msg}）。\n` +
+      '这不是模型或地址写错：请到服务商控制台（如阿里云百炼「费用与额度」）领取新免费额度或充值开通后付费，' +
+      '或换一个还有额度的 Key / 服务商。'
+    );
+  }
+  // 图片直传被拒（有些网关的聊天模型只接受公网 URL / 根本不接受 image_url）。
+  // 先确认错误确实与图片/多模态有关，别把纯文本请求的 "invalid content type" 也报成图片问题。
+  const mentionsImage = /image_url|image[\s_-]*(url|content|input)|multimodal|data:\s*image|图片|多模态/i.test(msg);
+  if (mentionsImage && /(unsupported|invalid|not\s*support|unrecognized|content[\s_-]*part|image_url|bad\s*request|400)/i.test(msg)) {
+    return (
+      `接口不接受图片直传（服务端原话：${msg}）。\n` +
+      '把设置里的「视觉路由」改成「自动」或「只用指定视觉模型」（会先把图片识别成文字再发），' +
+      '或换一个支持多模态 image_url 的聊天模型（如 qwen3-vl-plus / qwen-vl-max / gpt-4o）。'
+    );
+  }
+  // 实时/翻译/画图/语音/向量模型不能当聊天模型用（连通用的 /chat/completions 会回 400 url error）。
+  // 只有"模型名可疑 + 错误里也提到模型/URL/400"才归到这类，避免把网络超时也改写成模型问题。
+  const modelUrlCue = /realtime|url[\s_-]*error|please\s*check\s*url|model[\s_-]*(not|does)/i.test(msg);
+  if (modelUrlCue || (looksLikeNonChatModel(m) && /(400|404|invalid|not\s*found|unsupported|does\s*not\s*exist)/i.test(msg))) {
+    return (
+      `模型「${m}」不是可对话的聊天模型（实时/翻译/画图/语音/向量模型走的是别的接口，不能用于 /chat/completions）。\n` +
+      '请换聊天模型，例如 qwen-flash（快而省）、qwen-plus、qwen3-max；然后在「↻ 拉取可用模型」里选（列表里带「非聊天模型」标记的别选）。'
+    );
+  }
+  if (/401|invalid[\s_-]*api[\s_-]*key|incorrect[\s_-]*api|unauthorized|authentication|api[\s_-]*key/i.test(msg)) {
     return `鉴权失败（${msg}）。请检查设置里的 API Key 与服务地址是否匹配。`;
   }
-  if (/404|not\s*found/i.test(msg) && /\/chat\/completions|url/i.test(msg)) {
-    return `请求地址不对（${msg}）。设置里的「API 地址」应以 /v1 结尾（例如 …/compatible-mode/v1）。`;
+  if (/403|404|not\s*found/i.test(msg) && /\/chat\/completions|url|permission|forbidden/i.test(msg)) {
+    return `请求被服务端拒绝（${msg}）。检查 API 地址是否以 /v1 结尾（例如 …/compatible-mode/v1），以及 Key 是否有该模型的权限。`;
   }
   return msg;
 }
@@ -584,6 +744,11 @@ export class ChatClient {
   private dshSessionKey = 'chat';
   /** 可选：桌宠 MCP 服务端端点；DSH 模式下生成 MCP stdio patch 用 */
   private dshMcpProvider: (() => DshMcpEndpoint | null) | null = null;
+  /**
+   * 本轮要作为多模态 content 直接发给聊天模型的图片（视觉路由=聊天模型直读时）。
+   * 只活一轮：历史里只存文本，base64 不进上下文/不落盘。
+   */
+  private pendingImageParts: ImageDataPart[] = [];
 
   /** main 注入：返回当前运行中的桌宠 MCP 服务端端点（未启用返回 null）。 */
   setDshMcpProvider(provider: (() => DshMcpEndpoint | null) | null): void {
@@ -778,10 +943,25 @@ export class ChatClient {
     this.handlers = handlers;
   }
 
-  /** 运行时应用新配置；取消旧请求并清理旧上下文，下一条消息使用新参数。 */
+  /** 运行时应用新配置；只有换了后端/模型/接入方式才取消旧请求并清空上下文（见下）。 */
   updateSettings(settings: AppSettings): void {
-    this.cancel();
-    this.messages = [];
+    const prev = this.appSettings;
+    const nextMode: 'api' | 'dsh' = settings.aiMode === 'dsh' ? 'dsh' : 'api';
+    const str = (value: unknown): string => String(value ?? '').trim();
+    // 之前是"保存任何设置都 cancel + 清空上下文"：调个音量/桌宠大小就会吞掉正在生成的回复、
+    // 把对话历史清空。只有真正换后端/模型/接入方式才需要打断并清历史。
+    const backendChanged =
+      !prev ||
+      (prev.aiMode === 'dsh' ? 'dsh' : 'api') !== nextMode ||
+      str(prev.aiBaseUrl) !== str(settings.aiBaseUrl) ||
+      str(prev.aiApiKey) !== str(settings.aiApiKey) ||
+      str(prev.aiModel) !== str(settings.aiModel) ||
+      str(prev.provider) !== str(settings.provider) ||
+      str(prev.azureApiVersion) !== str(settings.azureApiVersion);
+    if (backendChanged) {
+      this.cancel();
+      this.messages = [];
+    }
     this.setWorkspaceRoot(settings.devWorkspaceRoot ?? '');
     // 桌宠名字：去掉控制字符并限长（会进 system prompt）
     this.petName = String(settings.petName ?? '')
@@ -800,7 +980,6 @@ export class ChatClient {
       showThinking: settings.showThinking !== false,
     };
     // 只有真的从 api 切到 dsh 才做一次聊天记录交接；保存任意设置都会走到这里，不能每次都置位。
-    const nextMode: 'api' | 'dsh' = settings.aiMode === 'dsh' ? 'dsh' : 'api';
     if (nextMode === 'dsh' && this.aiMode !== 'dsh') this.dshHistoryPending = true;
     this.aiMode = nextMode;
     this.appSettings = settings;
@@ -889,6 +1068,7 @@ export class ChatClient {
   async startChat(text: string, attachments?: AttachmentRef[]): Promise<void> {
     this.cancel();
     this.busy = true;
+    this.pendingImageParts = []; // 新一轮：上一轮的多模态图片不带到本轮
     try {
       if (this.aiMode === 'dsh') {
         // 新一轮开始：先清空思考浮窗旧内容（DSH 没有 API 工具循环的 start 事件）。
@@ -927,7 +1107,7 @@ export class ChatClient {
         this.handlers.onDone(clean);
         return;
       }
-      // API 模式：图片/音频先转换（不依赖当前聊天模型是否多模态）。
+      // API 模式：图片走多模态直读（视觉路由=聊天模型直读）或视觉模型转述；音频 ASR。
       const prep = attachments?.length
         ? await prepareAttachmentsForApi(this.appSettings, attachments)
         : { promptText: '' };
@@ -935,6 +1115,7 @@ export class ChatClient {
         this.handlers.onError(prep.blockedError);
         return;
       }
+      this.pendingImageParts = prep.imageParts ?? [];
       const userText = [text, prep.promptText].filter(Boolean).join('\n\n');
       await this.startChatInner(userText || text);
     } catch (err) {
@@ -1005,7 +1186,7 @@ export class ChatClient {
     // ---- 2. POST stream:true（http/https 原生，避免依赖全局 fetch 版本差异）----
     const payload = JSON.stringify({
       model: this.cfg.model,
-      messages: sentMessages,
+      messages: injectImagesIntoMessages(sentMessages, this.pendingImageParts),
       stream: true,
       temperature: this.cfg.temperature,
       stream_options: { include_usage: true }, // OpenAI/DeepSeek/Azure 均支持，尽量拿官方 usage
@@ -1055,19 +1236,12 @@ export class ChatClient {
         finish(false, `读取响应失败: ${err.message}`);
       });
       if (status !== 200) {
-        // 错误响应：收完 body 后给出可读错误
+        // 错误响应：收完 body 后给出可读错误（带 status/code/request_id，交给 friendlyAiError 翻译）
         let errBody = '';
         res.setEncoding('utf8');
         res.on('data', (chunk: string) => (errBody += chunk));
         res.on('end', () => {
-          let msg = `AI 服务返回 ${status}`;
-          try {
-            const j = JSON.parse(errBody) as { error?: { message?: string } };
-            if (j?.error?.message) msg = `AI 服务错误(${status}): ${j.error.message}`;
-          } catch {
-            if (errBody.trim()) msg += `: ${errBody.slice(0, 300)}`;
-          }
-          finish(false, msg);
+          finish(false, describeHttpError(status, errBody));
         });
         return;
       }
@@ -1143,6 +1317,28 @@ export class ChatClient {
   }
 
   /**
+   * 工具循环里按 token 预算裁剪较早的工具记录：
+   * 受保护前缀 = system + **本轮用户请求**（用对象引用定位，它可能不在 index 1，前面还有多轮历史）；
+   * 先删本轮请求之前的旧历史，再从"本轮请求之后的第一整步"开始删（assistant + 紧随的 tool），
+   * 绝不留下缺 assistant 的孤儿 tool 消息（协议会 400），也绝不动本轮请求。
+   * 步数放宽到 50 后，长任务很容易把上下文撑爆，所以每轮请求前收一次。
+   */
+  private trimToolLoopMessages(messages: ChatMessage[], requestMessage?: ChatMessage): void {
+    // 图片 base64 也占上下文（每跳都会重发）：从预算里先扣掉，避免"文本裁了、图片仍把请求撑爆"
+    const imageTokens = this.pendingImageParts.reduce((sum, part) => sum + Math.floor(part.dataUrl.length / 4), 0);
+    const budget = Math.floor(this.cfg.maxContextTokens * 0.6) - imageTokens;
+    trimToolLoopMessagesForBudget(messages, budget, requestMessage);
+  }
+
+  /** 工具预算用尽时的收尾文案（两种预算共用同一套"如实汇报最后一步 + 可继续"） */
+  private toolBudgetMessage(lastToolNote: string): string {
+    return lastToolNote
+      ? `我用了 ${MAX_TOOL_CALLS} 次工具调用还没做完，先停下。最后一步的结果是：${lastToolNote}\n` +
+        '你可以让我继续（我会接着做）；多步任务建议把 AI 模型换成 qwen3-coder / plus（flash 做多步容易半途而废）。'
+      : '这次要执行的操作太多了，我们分几步来比较稳妥（还没有拿到任何工具结果）。';
+  }
+
+  /**
    * 非流式单次请求（工具循环用）：返回文本与（若有）tool_calls。
    * 注：流式失败时作为回退路径（requestOnceJson）。
    */
@@ -1152,7 +1348,7 @@ export class ChatClient {
   ): Promise<{ text: string; toolCalls?: Array<{ id: string; name: string; args: string }> }> {
     const payload = JSON.stringify({
       model: this.cfg.model,
-      messages,
+      messages: injectImagesIntoMessages(messages, this.pendingImageParts),
       temperature: this.cfg.temperature,
       ...this.thinkingParam(),
       ...(tools ? { tools } : {}),
@@ -1179,10 +1375,15 @@ export class ChatClient {
       };
       req.on('response', (res) => {
         let body = '';
+        const status = res.statusCode ?? 0;
         res.setEncoding('utf8');
         res.on('data', (c) => (body += c));
         res.on('end', () => {
           clearActive();
+          if (status !== 200) {
+            reject(new Error(describeHttpError(status, body)));
+            return;
+          }
           try {
             const json = JSON.parse(body) as {
               choices?: Array<{ message?: { content?: string | null; tool_calls?: unknown[]; reasoning_content?: unknown } }>;
@@ -1190,7 +1391,8 @@ export class ChatClient {
               error?: { message?: string };
             };
             if (!json.choices?.[0]?.message) {
-              reject(new Error(json?.error?.message || 'AI 服务返回异常'));
+              // 200 但没有 choices：多半是模型不是聊天模型（服务端不会报错、只回一个空结构）
+              reject(new Error(`AI 服务返回异常（响应里没有 choices，模型可能不支持 /chat/completions）：${body.slice(0, 300)}`));
               return;
             }
             // 用量统计（参考 cost-tracker 精简）
@@ -1284,6 +1486,11 @@ export class ChatClient {
       history.splice(0, 2);
     }
     const messages: ChatMessage[] = [{ role: 'system', content: systemText }, ...history];
+    /**
+     * 本轮用户请求对象（受保护，任何情况下都不能被上下文裁剪删掉）。
+     * 注意 messages[1] 不一定是它：前面可能还有多轮历史（contextRounds 默认 10）。
+     */
+    const currentRequestMessage = messages[messages.length - 1];
 
     let finalText = '';
     let toolCallCount = 0;
@@ -1326,6 +1533,9 @@ export class ChatClient {
           observation: phase === 'reflect' ? lastObservation : '',
         });
         messages[0] = { role: 'system', content: this.buildSystemPrompt(userText, promptOrder, phaseText) };
+        // 长任务（最多 50 步）会把工具结果堆进上下文：每轮请求前先按 token 预算裁掉较早的整步记录，
+        // 保留 system + 原始用户请求 + 最近步骤；整步删除，避免出现缺 assistant 的孤儿 tool 消息导致协议 400。
+        this.trimToolLoopMessages(messages, currentRequestMessage);
         const resp = await this.requestOnce(messages, this.allToolDefs());
         const respText = typeof resp.text === 'string' ? resp.text.trim() : '';
         if (this.cancelled || generation !== this.chatGeneration) return;
@@ -1339,7 +1549,7 @@ export class ChatClient {
             break;
           }
           if (toolCallCount >= MAX_TOOL_CALLS) {
-            finalText = jsonAction.thought || '这次需要执行的操作太多了，我们分几步来比较稳妥。';
+            finalText = jsonAction.thought || this.toolBudgetMessage(lastToolNote);
             break;
           }
           const toolName = normalizeToolName(jsonAction.tool);
@@ -1381,7 +1591,7 @@ export class ChatClient {
         }
         this.handlers.onThink?.({ kind: 'tool', text: `决定调用：${calls.map((c) => c.name).join('、')}`, tool: calls[0]?.name });
         if (toolCallCount + calls.length > MAX_TOOL_CALLS) {
-          finalText = '这次需要执行的操作太多了，我们分几步来比较稳妥。';
+          finalText = this.toolBudgetMessage(lastToolNote);
           break;
         }
         messages.push({
@@ -1391,9 +1601,22 @@ export class ChatClient {
         });
         const roundResults: string[] = [];
         let planChanged = false;
+        /** 本步已累计的结果字符数：单步 8 个调用 × 4000 字仍可能撑爆上下文，超出就缩短后续结果 */
+        let roundResultChars = 0;
+        /** 本步已实际执行的调用数：超出并行上限的调用不再执行，但要逐个回结果保持协议完整 */
+        let stepExecuted = 0;
         for (const tc of calls) {
           if (this.cancelled || generation !== this.chatGeneration) return;
+          if (stepExecuted >= MAX_CALLS_PER_STEP) {
+            const skipped = `（单步并行工具调用超过 ${MAX_CALLS_PER_STEP} 个，这个没有执行；请分批重试）`;
+            this.handlers.onThink?.({ kind: 'tool', text: `跳过 ${tc.name}（超出单步并行上限）`, tool: tc.name });
+            messages.push({ role: 'tool', tool_call_id: tc.id, content: skipped });
+            roundResults.push(skipped);
+            lastToolNote = `${tc.name} → 未执行（超出单步并行上限）`;
+            continue;
+          }
           toolCallCount++;
+          stepExecuted++;
           if (tc.name === 'plan_update' || tc.name === 'plan_propose') planChanged = true;
           this.handlers.onThink?.({ kind: 'tool', text: `调用 ${tc.name}`, tool: tc.name });
           let result: string;
@@ -1410,7 +1633,9 @@ export class ChatClient {
           } catch (err) {
             result = `工具执行失败：${err instanceof Error ? err.message : String(err)}`;
           }
-          if (result.length > 4000) result = `${result.slice(0, 4000)}\n[工具结果已截断]`;
+          const perResultCap = Math.max(400, Math.min(4000, 12000 - roundResultChars));
+          if (result.length > perResultCap) result = `${result.slice(0, perResultCap)}\n[工具结果已截断]`;
+          roundResultChars += result.length;
           if (process.env.PET_LOG_TOOLS === '1') {
             console.log(`[tool] ${tc.name} 结果(${result.length}字)：${result.slice(0, 160).replace(/\n/g, ' ⏎ ')}`);
           }
@@ -1464,11 +1689,11 @@ export class ChatClient {
           const fallback = await this.requestOnce(fallbackMessages);
           finalText = fallback.text;
         } catch (err2) {
-          this.emitError(`AI 请求失败：${friendlyAiError(err2 instanceof Error ? err2.message : String(err2), this.cfg.model)}`);
+          this.emitError(err2 instanceof Error ? err2.message : String(err2));
           return;
         }
       } else {
-        this.emitError(`AI 请求失败：${friendlyAiError(msg, this.cfg.model)}`);
+        this.emitError(msg);
         return;
       }
     }
@@ -1490,7 +1715,7 @@ export class ChatClient {
   ): Promise<{ text: string; toolCalls?: Array<{ id: string; name: string; args: string }> }> {
     const payload = JSON.stringify({
       model: this.cfg.model,
-      messages,
+      messages: injectImagesIntoMessages(messages, this.pendingImageParts),
       temperature: this.cfg.temperature,
       stream: true,
       stream_options: { include_usage: true },
@@ -1564,14 +1789,7 @@ export class ChatClient {
           res.on('data', (c: string) => (body += c));
           res.on('end', () => {
             clearActive();
-            let msg = `AI 服务返回 ${status}`;
-            try {
-              const j = JSON.parse(body) as { error?: { message?: string } };
-              if (j?.error?.message) msg = `AI 服务错误(${status}): ${j.error.message}`;
-            } catch {
-              /* 保留默认信息 */
-            }
-            reject(new Error(msg));
+            reject(new Error(describeHttpError(status, body)));
           });
           return;
         }
@@ -1701,6 +1919,7 @@ export class ChatClient {
     this.dsh?.cancel(); // DSH 桥接的当前子进程/排队也要停
     this.cancelled = true;
     this.chatGeneration++;
+    this.pendingImageParts = []; // 取消/新一轮后不再携带上一轮的多模态图片
     const act = this.active;
     this.active = null;
     if (act && !act.done) {
@@ -1709,6 +1928,12 @@ export class ChatClient {
         act.req?.destroy();
       } catch {
         /* ignore */
+      }
+      // 被取消的这一轮不会再有 onDone/onError：必须通知主进程收尾，否则思考浮窗/挂起提问永远不结束
+      try {
+        this.handlers.onAbort?.();
+      } catch {
+        /* 回调异常不能打断取消本身 */
       }
     }
   }
@@ -1980,7 +2205,14 @@ export class ChatClient {
   private emitError(message: string): void {
     if (this.cancelled) return;
     try {
-      this.handlers.onError(message);
+      // 统一在这里翻译**一次**：调用方只传原始 err.message（或已经可读的自定义文案），
+      // 不要在调用方先 friendlyAiError 一次，否则鉴权/额度提示会自我嵌套。
+      const friendly = friendlyAiError(message, this.cfg.model);
+      const text =
+        friendly === message && !/^(AI 请求失败|AI 请求超时|AI 服务)/.test(message)
+          ? `AI 请求失败：${message}`
+          : friendly;
+      this.handlers.onError(text);
     } catch {
       /* ignore */
     }

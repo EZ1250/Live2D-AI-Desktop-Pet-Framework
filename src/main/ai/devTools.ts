@@ -272,7 +272,7 @@ const DANGEROUS_RULES: Array<{ test: (cmd: string, parts: string[]) => boolean; 
   },
   {
     test: (_cmd, parts) => parts.some((p) => /^set-executionpolicy\b/.test(p) || /^start-process\b.*-verb\s+runas/.test(p)),
-    reason: '提权 / 绕过执行策略的命令',
+    reason: '提权 / 绕过执行策略的命令（启动普通程序请用电脑操控工具：computer_key_press 发 win 键 → computer_ui_type 输入程序名 → enter，不要用 Start-Process -Verb RunAs）',
   },
 ];
 

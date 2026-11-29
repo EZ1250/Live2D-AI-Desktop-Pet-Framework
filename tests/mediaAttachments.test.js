@@ -26,6 +26,10 @@ const {
   allowedSendRoots,
   isForbiddenSendFile,
   checkMediaCompatibilityCore,
+  shouldSendImagesDirect,
+  buildDirectImageParts,
+  injectImagesIntoMessages,
+  prepareAttachmentsForApi,
   MAX_IMAGE_BYTES,
   MAX_TOTAL_ATTACHMENT_BYTES,
   MAX_ATTACHMENTS,
@@ -91,6 +95,66 @@ describe('isVisionModelName / resolveVisionModel', () => {
       resolveVisionTransport(settings({ visionBaseUrl: 'https://vision.example/v1', visionApiKey: 'sk-vision' })),
       { baseUrl: 'https://vision.example/v1', apiKey: 'sk-vision' },
     );
+  });
+});
+
+describe('多模态直读（image_url 直发）', () => {
+  function realImage(name = 'shot.png', bytes = 128) {
+    const filePath = path.join(tmpRoot, name);
+    fs.writeFileSync(filePath, Buffer.alloc(bytes, 7));
+    return { path: filePath, name, mime: 'image/png' };
+  }
+
+  it('shouldSendImagesDirect：auto+视觉模型→直读；auto+文本模型→转述；chat→强制直读；custom→转述', () => {
+    assert.equal(shouldSendImagesDirect(settings({ aiModel: 'qwen3-vl-plus' })), true);
+    assert.equal(shouldSendImagesDirect(settings({ aiModel: 'qwen-flash' })), false);
+    assert.equal(shouldSendImagesDirect(settings({ aiModel: 'qwen-flash', visionRoute: 'chat' })), true);
+    assert.equal(
+      shouldSendImagesDirect(settings({ aiModel: 'qwen3-vl-plus', visionRoute: 'custom', visionModel: 'qwen3-vl-plus' })),
+      false,
+    );
+    // 名字带 omni/audio 的实时/语音模型不是聊天模型，不能直读
+    assert.equal(shouldSendImagesDirect(settings({ aiModel: 'qwen3.8-omni-flash-realtime' })), false);
+  });
+
+  it('buildDirectImageParts：读成 data URL；缺文件抛可读错误', () => {
+    const img = realImage('direct.png', 64);
+    const parts = buildDirectImageParts([img]);
+    assert.equal(parts.length, 1);
+    assert.equal(parts[0].dataUrl.startsWith('data:image/png;base64,'), true);
+    assert.equal(parts[0].name, 'direct.png');
+    assert.throws(
+      () => buildDirectImageParts([{ path: path.join(tmpRoot, 'nope.png'), name: 'nope.png', mime: '' }]),
+      /读取图片失败/,
+    );
+  });
+
+  it('injectImagesIntoMessages：塞进最后一条 user 消息，历史保持纯文本', () => {
+    const parts = buildDirectImageParts([realImage('inject.png', 32)]);
+    const messages = [
+      { role: 'system', content: 'sys' },
+      { role: 'user', content: '这是什么？' },
+    ];
+    const out = injectImagesIntoMessages(messages, parts);
+    assert.equal(out.length, 2);
+    assert.equal(Array.isArray(out[1].content), true);
+    assert.equal(out[1].content[0].type, 'text');
+    assert.equal(out[1].content[0].text, '这是什么？');
+    assert.equal(out[1].content[1].type, 'image_url');
+    assert.equal(out[1].content[1].image_url.url.startsWith('data:image/png;base64,'), true);
+    // 原数组不被修改（聊天历史里不会留下 base64）
+    assert.equal(Array.isArray(messages[1].content), false);
+    // 没有 user 消息时原样返回
+    assert.deepEqual(injectImagesIntoMessages([{ role: 'system', content: 'x' }], parts), [{ role: 'system', content: 'x' }]);
+  });
+
+  it('prepareAttachmentsForApi：直读模式下不发转述请求，返回 imageParts + 说明', async () => {
+    const img = realImage('prep.png', 64);
+    const att = { path: img.path, name: img.name, mime: 'image/png', size: 64, kind: 'image' };
+    const prep = await prepareAttachmentsForApi(settings({ aiModel: 'qwen3-vl-plus' }), [att]);
+    assert.equal(prep.blockedError, undefined);
+    assert.equal(prep.imageParts.length, 1);
+    assert.equal(prep.promptText.includes('多模态直读'), true);
   });
 });
 

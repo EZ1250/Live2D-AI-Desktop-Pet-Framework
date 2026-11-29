@@ -361,9 +361,9 @@ const api: ElectronAPI = {
     return ipcRenderer.invoke(IPC_ASK_ANSWER, payload);
   },
 
-  /** 订阅"提问已失效"（超时/退出）：渲染层收起提问框。 */
+  /** 订阅"提问已失效"（超时/退出）：渲染层收起提问框；带上 id 以便只关掉那一条（不误关新提问）。 */
   onAskCancel(cb) {
-    return subscribeChannel<unknown>(IPC_ASK_CANCEL, () => cb());
+    return subscribeChannel<{ id?: string } | undefined>(IPC_ASK_CANCEL, (payload) => cb(payload ?? undefined));
   },
 
   /**

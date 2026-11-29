@@ -361,7 +361,7 @@
           </label>
           <label>视觉专用地址<input id="setting-vision-base-url" name="visionBaseUrl" placeholder="留空=复用上面的聊天 API 地址" /></label>
           <label>视觉专用 Key<input id="setting-vision-api-key" name="visionApiKey" type="password" placeholder="留空=复用上面的聊天 API Key" /></label>
-          <p class="settings-hint">当前聊天模型不支持图片时，会先用这个视觉模型识别图片内容；音频会先转写成文字再发送。</p>
+          <p class="settings-hint">「自动」：聊天模型本身支持图片就把图片直接发给它（多模态直读），否则先用这个视觉模型识别成文字；「聊天模型直读」强制直传（接口不支持时会提示改回）。音频会先转写成文字再发送。</p>
         </fieldset>
         <!-- 语音识别（转写）：与聊天模型分开配；自检按钮用内置合成音频打两条路由 -->
         <fieldset class="settings-fieldset">

@@ -235,6 +235,12 @@ let sendToRenderer = () => { };
 let devAutoAllowWrites = false;
 /** 用户选过"本次会话内不再询问任何操作（含命令）"后置为 true（仅内存；危险命令仍会被拦） */
 let devAutoAllowAll = false;
+/** 用户选过"本次会话内不再询问抓网页"后置为 true（仅内存，重启恢复） */
+let webFetchAutoAllow = false;
+/** 用户选过"本次会话内不再询问任何操作（含命令）"后，电脑操控/外部 MCP 也本会话放行（仅内存） */
+let allowComputerControlSession = false;
+/** 用户选过"本次会话内不再询问这个 MCP 工具"后记录的 server/tool（仅内存，重启恢复） */
+const mcpAutoAllowTools = new Set();
 /** 应用正在退出：退出流程里不许再把窗口的 close 拦下来（否则 quit 会被卡住） */
 let appQuitting = false;
 /** 本次会话里 AI 已经读过的文件（相对工作区、正斜杠）——写/改这些文件之前要求先读 */
@@ -312,7 +318,7 @@ function openWorkspacePath(args) {
     if (!stat.isDirectory()) {
         const ext = path.extname(abs).toLowerCase();
         if (!OPENABLE_EXTENSIONS.has(ext)) {
-            return `为安全起见不打开 ${ext || '（无扩展名）'} 文件（只放行文档/图片/网页类）。要执行它请用 shell_run。`;
+            return `为安全起见不打开 ${ext || '（无扩展名）'} 文件（只放行文档/图片/网页类）。要启动程序请用电脑操控工具：computer_key_press 发 win 键 → computer_ui_type 输入程序名 → computer_key_press 发送 enter（不要用 shell_run 提权启动）。`;
         }
     }
     try {
@@ -1740,6 +1746,7 @@ let activeChatRounds = 0;
 /** 用户向 AI 提问：立刻打开思考浮窗（不抢焦点），并取消待执行的自动收起 */
 function onChatRoundStarted(resolver, srv) {
     activeChatRounds++;
+    resetComputerControlRound(); // 新一轮对话：电脑操控许可重新确认一次
     if (thinkAutoHideTimer) {
         clearTimeout(thinkAutoHideTimer);
         thinkAutoHideTimer = null;
@@ -1874,28 +1881,88 @@ async function askUser(question, options) {
     // 先把思考浮窗打开并等它就绪：问题要弹在"思考页面"里，且此时必须已经在跑
     await ensureThinkWindowReady();
     return new Promise((resolve) => {
+        /** 重发定时器：窗口刚加载完时渲染层可能还没订阅 IPC（ask 事件会丢），同 id 重发是幂等的 */
+        const retries = [];
+        const clearRetries = () => {
+            for (const t of retries)
+                clearTimeout(t);
+            retries.length = 0;
+        };
+        // 统一出口：清重发定时器后再 resolve（回答/超时/失败都走这里）
+        const finish = (answer) => {
+            clearRetries();
+            resolve(answer);
+        };
         const timer = setTimeout(() => {
             pendingAsks.delete(id);
-            // 通知渲染层收起提问框并结束"等待确认"暂停态（否则超时后弹窗会一直留在屏幕上）
             cancelAskEverywhere(id);
-            resolve('用户未在时限内回答。');
+            finish('用户未在时限内回答。');
             scheduleThinkAutoHide(); // 等它等完了：浮窗可以正常收起了
         }, 120000);
-        pendingAsks.set(id, { resolve, timer });
-        const target = askTargetWindow();
-        if (target) {
-            if (!sendToWindow(target, contracts_1.IPC_ASK_QUESTION, { id, question: q, options: opts.slice(0, 4) })) {
-                clearTimeout(timer);
-                pendingAsks.delete(id);
-                resolve('提问发送失败。');
-            }
+        pendingAsks.set(id, { resolve: finish, timer });
+        // 优先弹在思考浮窗；窗口不可用/页面还没就绪要回落，否则会立刻回"提问发送失败"，
+        // 模型就可能把一句失败误说成"120 秒没人点"（真踩过）。
+        const candidates = [];
+        for (const w of [askTargetWindow(), chatWindow, mainWindow]) {
+            if (w && !w.isDestroyed() && !candidates.includes(w))
+                candidates.push(w);
         }
-        else {
+        const payload = { id, question: q, options: opts.slice(0, 4) };
+        let deliveryAttempt = 0;
+        const deliver = () => {
+            if (!pendingAsks.has(id))
+                return;
+            // 每次重发换一个候选窗口：sendToWindow 成功 ≠ 用户看得见——
+            // 窗口可能还在加载（渲染层尚未订阅 IPC）或已隐藏，只发第一个会"静默白等 120s"。
+            const len = candidates.length;
+            for (let k = 0; k < len; k += 1) {
+                const w = candidates[(deliveryAttempt + k) % len];
+                if (sendToWindow(w, contracts_1.IPC_ASK_QUESTION, payload))
+                    break;
+            }
+            deliveryAttempt += 1;
+            // 候选窗口都没发出去：保留 pending 让下一轮重试（窗口可能在重建），超时兜底
+        };
+        if (!candidates.length) {
             clearTimeout(timer);
             pendingAsks.delete(id);
-            resolve('提问失败：窗口不可用。');
+            finish('提问失败：没有可用窗口（桌宠窗口可能已关闭）。');
+            return;
         }
+        deliver();
+        for (const ms of [600, 1500, 3000])
+            retries.push(setTimeout(deliver, ms));
     });
+}
+/** 确认框按钮点出来的"允许"（含各门自己的"本次会话内不再询问"选项） */
+function isConfirmAllow(verdict) {
+    const text = String(verdict ?? '').trim();
+    return text === '允许' || /^允许（.+）$/.test(text);
+}
+/** 确认框按钮点出来的"拒绝" */
+function isConfirmDeny(verdict) {
+    return String(verdict ?? '').trim() === '拒绝';
+}
+/**
+ * 用户在确认框底部输入框"打字"而不是点按钮时的原文。
+ * 这里**不猜语义**（不硬编码"可以/好/OK"这类同义词）——把原文交给 AI 去理解：
+ * 工具结果里带上这句话，模型自己决定是同意、拒绝还是继续追问。
+ */
+function freeTextAnswer(verdict) {
+    const text = String(verdict ?? '').trim();
+    if (!text || isConfirmAllow(text) || isConfirmDeny(text))
+        return '';
+    // askUser 自己的失败/超时/关闭回执不是"用户打字回答"，别当成用户原话交给模型；
+    // 用精确前缀，别用单字"提问"（用户回答"提问一下：…"会被误吞）。
+    if (/^(用户未在时限内回答|提问失败|提问超时|提问发送失败|用户未提供有效回答|应用正在关闭)/.test(text))
+        return '';
+    return text;
+}
+/** 自由文字回答 → 返回给模型的提示：这次没执行，由模型理解用户意思后决定下一步 */
+function freeTextConfirmResult(text) {
+    return '用户没有点确认按钮，而是在输入框里回复了：「' + text + '」。这次操作没有执行。' +
+        '请自己理解这句话的意思：如果是"同意/可以"，就再次调用同一个工具（会再弹一次确认，用户点「允许」即可）；' +
+        '如果说的是别的，就照用户的意思做；拿不准就再问一次。不要把这句回复当成"拒绝"，也不要假装已经执行。';
 }
 /** 注册用户回答通道（只需一次） */
 function registerAskAnswerHandler() {
@@ -1915,6 +1982,12 @@ function registerAskAnswerHandler() {
             scheduleThinkAutoHide();
         return { ok: true };
     });
+}
+/** 取消/退出/关窗时清理挂起提问：先通知所有窗口收起弹窗，再统一 resolve（不然弹窗成孤儿） */
+function abortPendingAsks(reason) {
+    for (const [id] of pendingAsks)
+        cancelAskEverywhere(id);
+    clearPendingAsks(reason);
 }
 /** 退出/关窗时清理挂起提问 */
 function clearPendingAsks(reason) {
@@ -2399,6 +2472,12 @@ async function bootstrap() {
             pushToWindows(contracts_1.IPC_AI_ERROR, { message });
             onChatRoundFinished(); // 出错同样收尾，别让浮窗一直挂着
         },
+        onAbort: () => {
+            // 这一轮被新消息/设置变更/退出取消：不会再有 onDone/onError，必须在这里收尾，
+            // 否则 activeChatRounds 永远 >0（思考浮窗不自动收起），挂起的确认弹窗也成孤儿。
+            abortPendingAsks('本轮对话已取消');
+            onChatRoundFinished();
+        },
         onThink: (evt) => pushToWindows(contracts_1.IPC_THINK_PUSH, evt), // 思考浮窗
         // AI 回发媒体（DSH 的 [[send:...]] 标记解析后 / 工具 send_to_user）：推给聊天窗显示卡片
         onMedia: (payload) => pushToWindows(contracts_1.IPC_CHAT_MEDIA, payload),
@@ -2612,7 +2691,10 @@ async function bootstrap() {
                 { label: '允许', description: '按计划开始动手' },
                 { label: '拒绝', description: '先不执行，我要调整' },
             ]);
-            return verdict === '允许'
+            const planTextAnswer = freeTextAnswer(verdict);
+            if (planTextAnswer)
+                return freeTextConfirmResult(planTextAnswer);
+            return isConfirmAllow(verdict)
                 ? '用户已批准该计划，可以开始按步骤动手（每步仍会单独确认）。'
                 : '用户没有批准这个计划。请先问清楚他想怎么调整，不要直接开工，也不要换个说法重试同一计划。';
         }
@@ -2699,7 +2781,10 @@ async function bootstrap() {
                 { label: '允许', description: '设为开发工作区' },
                 { label: '拒绝', description: '保持原样' },
             ]);
-            if (verdict !== '允许')
+            const rootTextAnswer = freeTextAnswer(verdict);
+            if (rootTextAnswer)
+                return freeTextConfirmResult(rootTextAnswer);
+            if (!isConfirmAllow(verdict))
                 return '用户未同意切换开发工作区。可以问用户想在哪个目录干活。';
             try {
                 fs.mkdirSync(abs, { recursive: true });
@@ -2775,11 +2860,11 @@ async function bootstrap() {
                     { label: '允许', description: '继续执行该操作' },
                     {
                         label: '允许（本次会话内不再询问写入类操作）',
-                        description: '只对建目录/写文件/改文件生效；执行命令仍会单独询问，重启后恢复询问',
+                        description: '建目录/写文件/改文件，以及待办/笔记/提醒/桌宠设置等轻量写入都不再逐个确认；执行命令仍会单独询问，重启后恢复询问',
                     },
                     {
                         label: '允许（本次会话内不再询问任何操作，含命令）',
-                        description: '写文件与执行命令都不再问（危险命令仍会被拦截）；适合多步任务，重启后恢复询问',
+                        description: '写文件、执行命令、电脑操控、抓网页、外部 MCP 都不再逐个确认（危险命令仍会被拦截）；适合多步任务，重启后恢复询问',
                     },
                     { label: '拒绝', description: '取消本次操作' },
                 ]);
@@ -2788,9 +2873,11 @@ async function bootstrap() {
             if (verdict === '允许（本次会话内不再询问任何操作，含命令）') {
                 devAutoAllowWrites = true;
                 devAutoAllowAll = true;
+                webFetchAutoAllow = true;
+                allowComputerControlSession = true;
                 try {
                     sendToRenderer(contracts_1.IPC_UI_BUBBLE, {
-                        text: '本次会话内不再询问：写文件与执行命令会直接进行（危险命令仍会被拦下）。',
+                        text: '本次会话内不再询问：写文件、执行命令、电脑操控、抓网页都会直接进行（危险命令仍会被拦下）。',
                         ttlMs: 6000,
                     });
                 }
@@ -2798,10 +2885,14 @@ async function bootstrap() {
                     /* 气泡推不出去不影响流程 */
                 }
             }
-            const allowed = verdict === '允许' ||
-                verdict === '允许（本次会话内不再询问写入类操作）' ||
-                verdict === '允许（本次会话内不再询问任何操作，含命令）';
-            if (!allowed) {
+            if (!isConfirmAllow(verdict)) {
+                if (String(verdict).startsWith('用户未在时限内回答'))
+                    return '等待确认超时（120 秒内没有收到你的选择），这次没有执行；需要的话再让我重试一次。';
+                const freeText = freeTextAnswer(verdict);
+                if (freeText)
+                    return freeTextConfirmResult(freeText);
+                if (/^(提问失败|提问发送失败|应用正在关闭)/.test(String(verdict)))
+                    return `确认弹窗没能打开（${String(verdict)}），这次没有执行。`;
                 return '用户已拒绝该操作，未执行。';
             }
         }
@@ -2820,13 +2911,30 @@ async function bootstrap() {
             'set_emotion',
             'play_motion',
         ]);
-        if (WRITE_TOOLS.has(name) && (0, chatClient_1.loadAppSettings)().confirmTools === true) {
+        if (WRITE_TOOLS.has(name) && (0, chatClient_1.loadAppSettings)().confirmTools === true
+            && !devAutoAllowWrites && !devAutoAllowAll && permMode !== 'auto-edit') {
+            // 轻量写操作（待办/笔记/提醒/桌宠设置）与开发工作区写操作共用同一个"会话内不再询问"开关，
+            // 否则用户点了「本次会话内不再询问写入类操作」后这些工具还会一个个弹（老 bug）。
             const verdict = await askUser(`是否允许执行「${name}」？`, [
                 { label: '允许', description: '继续执行该操作' },
+                {
+                    label: '允许（本次会话内不再询问这类操作）',
+                    description: '待办/笔记/提醒/桌宠设置等轻量操作不再逐个确认；开发工作区写文件也一并免询问，重启后恢复询问',
+                },
                 { label: '拒绝', description: '取消本次操作' },
             ]);
-            if (verdict !== '允许')
+            if (verdict === '允许（本次会话内不再询问这类操作）')
+                devAutoAllowWrites = true;
+            if (!isConfirmAllow(verdict)) {
+                if (String(verdict).startsWith('用户未在时限内回答'))
+                    return '等待确认超时（120 秒内没有收到你的选择），这次没有执行。';
+                const freeText = freeTextAnswer(verdict);
+                if (freeText)
+                    return freeTextConfirmResult(freeText);
+                if (/^(提问失败|提问发送失败|应用正在关闭)/.test(String(verdict)))
+                    return `确认弹窗没能打开（${String(verdict)}），这次没有执行。`;
                 return '用户已拒绝该操作，未执行。';
+            }
         }
         switch (name) {
             case 'get_time':
@@ -2894,12 +3002,26 @@ async function bootstrap() {
                 const url = s(args.url).trim();
                 if (!url)
                     return '请给出要抓取的网址。';
-                const verdict = await askUser(`是否允许抓取这个网页？\n${url.length > 300 ? `${url.slice(0, 300)}…` : url}`, [
-                    { label: '允许', description: '抓取并阅读该网页' },
-                    { label: '拒绝', description: '不抓取' },
-                ]);
-                if (verdict !== '允许')
-                    return '用户拒绝抓取这个网页，未执行。';
+                if (!webFetchAutoAllow && !devAutoAllowAll) {
+                    const verdict = await askUser(`是否允许抓取这个网页？\n${url.length > 300 ? `${url.slice(0, 300)}…` : url}`, [
+                        { label: '允许', description: '抓取并阅读该网页' },
+                        {
+                            label: '允许（本次会话内不再询问抓网页）',
+                            description: '之后本会话抓网页不再逐个确认（只读操作），重启后恢复询问',
+                        },
+                        { label: '拒绝', description: '不抓取' },
+                    ]);
+                    if (verdict === '允许（本次会话内不再询问抓网页）')
+                        webFetchAutoAllow = true;
+                    if (!isConfirmAllow(verdict)) {
+                        const freeText = freeTextAnswer(verdict);
+                        if (freeText)
+                            return freeTextConfirmResult(freeText);
+                        if (/^(提问失败|提问发送失败|应用正在关闭)/.test(String(verdict)))
+                            return `确认弹窗没能打开（${String(verdict)}），这次没有抓取网页。`;
+                        return '用户拒绝抓取这个网页，未执行。';
+                    }
+                }
                 return await (0, webTools_1.webFetch)(args);
             }
             case 'weather_get':
@@ -2919,15 +3041,18 @@ async function bootstrap() {
             case 'computer_screen_click':
                 return executeComputerTool(name, args);
             case 'screen_capture':
-                // 截屏会把屏幕内容写进磁盘 → 属于"留下痕迹"的操作，先请用户点一次确认。
+                // 截屏会把屏幕内容写进磁盘 → 属于"留下痕迹"的操作；
+                // 和电脑操控共用"本轮首次操作确认一次"的许可（同轮连续截屏不再逐个确认）。
                 {
-                    const p = typeof args.save_path === 'string' && args.save_path.trim() ? `\n保存到：${args.save_path.trim()}` : '\n保存到：图片文件夹下的「Pet截图」';
-                    const verdict = await askUser(`要截取整个屏幕吗？${p}`, [
-                        { label: '允许', description: '截屏并保存成 PNG' },
-                        { label: '拒绝', description: '不截屏' },
-                    ]);
-                    if (verdict !== '允许')
+                    if (!(await confirmComputerControlOnce('screen_capture', args))) {
+                        const capText = takeComputerControlText();
+                        if (capText)
+                            return freeTextConfirmResult(capText);
+                        const capReason = takeComputerControlRejectReason();
+                        if (capReason)
+                            return capReason;
                         return '用户拒绝截屏，未执行。';
+                    }
                     return await (0, screenTools_1.captureScreen)(args);
                 }
             case 'meeting_create': {
@@ -3899,21 +4024,84 @@ async function captureDebugScreenshots(dir, round = 0) {
     }
 }
 /** MCP 工具：权限模式检查 → 用户确认（autoApprove 跳过）→ 调用外部服务 */
-/** 内置电脑控制：动作类工具先确认，只读工具直接执行。 */
+/**
+ * 电脑操控许可：一轮对话只确认一次。
+ * 模型一次任务里常会连续点/输入/按键/截屏，每次弹确认会打断操作；所以本轮第一次
+ * 动作类电脑操作时弹一次，同轮后续直接沿用结果；换到下一轮对话重新确认。
+ * 拒绝后本轮不再执行任何电脑操控（避免反复弹窗）。
+ */
+let computerControlRoundState = 'idle'; // idle=未确认 / allowed=本轮已允许 / denied=本轮已拒绝
+/** 用户在确认框里"打字"而不是点按钮时的原话：交给模型理解 */
+let computerControlLastText = '';
+/** 本轮确认"没完成"的真实原因（超时/弹窗没打开）：不能当成用户拒绝 */
+let computerControlRejectReason = '';
+function resetComputerControlRound() {
+    computerControlRoundState = 'idle';
+    computerControlLastText = ''; // 别把上一轮的"用户原话"带进下一轮
+    computerControlRejectReason = '';
+}
+/** 本轮首次电脑操控/截屏时确认一次；返回 true=可以执行 */
+async function confirmComputerControlOnce(name, args) {
+    if (computerControlRoundState === 'allowed' || allowComputerControlSession)
+        return true;
+    if (computerControlRoundState === 'denied')
+        return false;
+    let preview = '';
+    try {
+        preview = JSON.stringify(args ?? {}).slice(0, 300);
+    }
+    catch {
+        preview = String(args).slice(0, 300);
+    }
+    const verdict = await askUser(`电脑控制操作：${name}\n参数：${preview}\n\n本轮对话内后续电脑操作将不再逐个确认。`, [
+        { label: '允许', description: '本轮允许电脑操控（点/输入/按键/截屏等）' },
+        { label: '拒绝', description: '本轮不执行电脑操控，让模型如实说明' },
+    ]);
+    if (!isConfirmAllow(verdict)) {
+        const freeText = freeTextAnswer(verdict);
+        if (freeText) {
+            // 交给 AI 理解：本轮状态保持 idle，模型再调用时会重新弹确认
+            computerControlRoundState = 'idle';
+            computerControlLastText = freeText;
+            return false;
+        }
+        // 超时 / 弹窗没打开 ≠ 用户拒绝：保持 idle（下次还能再确认），并把真实原因交给模型
+        if (/^(用户未在时限内回答|提问失败|提问发送失败|应用正在关闭)/.test(String(verdict))) {
+            computerControlRoundState = 'idle';
+            computerControlRejectReason = `电脑操控确认没有完成（${String(verdict)}），本轮操作没有执行；需要时再发起一次。`;
+            return false;
+        }
+        computerControlRoundState = 'denied';
+        return false;
+    }
+    computerControlRoundState = 'allowed';
+    return true;
+}
+/** 取走"确认没完成"的真实原因（超时/弹窗没打开）；没有则返回空串 */
+function takeComputerControlRejectReason() {
+    const reason = computerControlRejectReason;
+    computerControlRejectReason = '';
+    return reason;
+}
+/** 取走"用户打字回答"的原文（交给模型理解）；没有则返回空串 */
+function takeComputerControlText() {
+    const text = computerControlLastText;
+    computerControlLastText = '';
+    return text;
+}
+/** 内置电脑控制：动作类工具本轮首次调用时确认一次；只读工具（列窗口/控件树/查找）直接执行。 */
 async function executeComputerTool(name, rawArgs) {
     const args = rawArgs ?? {};
-    const preview = (() => {
-        try { return JSON.stringify(args).slice(0, 300); }
-        catch { return String(args).slice(0, 300); }
-    })();
     if (name !== 'computer_list_windows' && name !== 'computer_ui_tree' && name !== 'computer_ui_find') {
-        const verdict = await askUser(`电脑控制操作：${name}
-参数：${preview}`, [
-            { label: '允许', description: '执行这一次电脑控制' },
-            { label: '拒绝', description: '不执行，让模型如实说明' },
-        ]);
-        if (verdict !== '允许')
-            return '用户已拒绝该电脑控制操作，未执行。';
+        if (!(await confirmComputerControlOnce(name, args))) {
+            const ctlText = takeComputerControlText();
+            if (ctlText)
+                return freeTextConfirmResult(ctlText);
+            const ctlReason = takeComputerControlRejectReason();
+            if (ctlReason)
+                return ctlReason;
+            return '用户已拒绝电脑控制操作，本轮不再执行；如仍需操作请在下一轮对话重新发起。';
+        }
     }
     try {
         return await (0, computerUseTools_1.executeComputerTool)(name, args);
@@ -3933,7 +4121,8 @@ async function execMcpTool(name, rawArgs) {
     const target = client.describeTool(name);
     if (!target)
         return `未知 MCP 工具：${name}`;
-    if (!client.isAutoApprove(name)) {
+    const mcpKey = `${target.server}/${target.tool}`;
+    if (!client.isAutoApprove(name) && !mcpAutoAllowTools.has(mcpKey) && !allowComputerControlSession) {
         let argsPreview = '';
         try {
             argsPreview = JSON.stringify(rawArgs ?? {});
@@ -3945,10 +4134,22 @@ async function execMcpTool(name, rawArgs) {
             argsPreview = `${argsPreview.slice(0, 300)}…`;
         const verdict = await askUser(`是否允许调用 MCP 工具「${target.server}/${target.tool}」？\n参数：${argsPreview}`, [
             { label: '允许', description: '执行这一次外部工具调用' },
+            {
+                label: '允许（本次会话内不再询问这个工具）',
+                description: '之后本会话调用这个外部工具不再逐个确认，重启后恢复询问',
+            },
             { label: '拒绝', description: '不执行，让模型如实说明' },
         ]);
-        if (verdict !== '允许')
+        if (verdict === '允许（本次会话内不再询问这个工具）')
+            mcpAutoAllowTools.add(mcpKey);
+        if (!isConfirmAllow(verdict)) {
+            const freeText = freeTextAnswer(verdict);
+            if (freeText)
+                return freeTextConfirmResult(freeText);
+            if (/^(提问失败|提问发送失败|应用正在关闭)/.test(String(verdict)))
+                return `确认弹窗没能打开（${String(verdict)}），这次没有调用外部工具。`;
             return '用户已拒绝该 MCP 工具调用，未执行。';
+        }
     }
     try {
         return await client.callTool(name, rawArgs);
@@ -4167,6 +4368,7 @@ async function askPetChat(promptText) {
         const reply = await new Promise((resolve, reject) => {
             externalChatResolve = resolve;
             externalChatReject = reject;
+            resetComputerControlRound(); // 外部桥接的一轮对话：电脑操控许可重新确认一次
             externalChat.startChat(promptText.slice(0, 2000)).catch((err) => {
                 externalChatResolve = null;
                 externalChatReject = null;
@@ -4244,6 +4446,7 @@ async function askPetChatDetail(promptText) {
             new Promise((resolve, reject) => {
                 phoneChatResolve = resolve;
                 phoneChatReject = reject;
+                resetComputerControlRound(); // 手机桥接的一轮对话：电脑操控许可重新确认一次
                 chat.startChat(promptText.slice(0, 2000)).catch((err) => {
                     phoneChatResolve = null;
                     phoneChatReject = null;

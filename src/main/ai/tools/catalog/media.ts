@@ -42,7 +42,7 @@ export const tool_screen_capture: ToolDef = {
     function: {
       name: 'screen_capture',
       description:
-        '截取整个屏幕并保存成 PNG（用户说"截个图""把屏幕拍下来"时用）。默认存到图片文件夹下的「Pet截图」。多显示器可以用 display 指定第几块屏。截的是屏幕，不是应用自己的窗口。',
+        '截取整个屏幕并保存成 PNG（用户说"截个图""把屏幕拍下来"时用）。默认存到图片文件夹下的「Pet截图」。多显示器可以用 display 指定第几块屏。截的是屏幕，不是应用自己的窗口。截屏与电脑操控共用"本轮对话首次操作确认一次"的许可。',
       parameters: {
         type: 'object',
         properties: {
